@@ -1,18 +1,20 @@
-# ND-SCALPING V6 - AGRESSIVA - LUCRA A TODO O INSTANTE
+# ND-SCALPING V6 - FIXA + TRAVA ANTI-RECUO - COM MELHORIAS
 # VISUAL IGUAL. Cartoes SHORT vermelho / LONG verde. Dentro: Lado - Tipo / Ref -> Alvo - PnL / Falta pontos.
-# REGRAS AGRESSIVAS:
-# 1. REF VIVA, NAO FIXA: Ref = preco vivo, sempre. GRID anda com o preco, nao fica para tras.
-# 2. PENDING COLADO, SEM ESPACO: a cada segundo, PENDING ja esta em preco +/- passo. Preco sobe: SHORT colado, LONG espera. Preco desce: LONG colado, SHORT espera. Preco mexeu 100, PENDING ja mexeu 100.
-# 3. TOCOU, VIROU ACTIVE NA HORA. Sem esperar proximo ciclo, sem esperar respiro.
-# 4. FECHOU, NASCEU LOGO: fechou LONG com lucro, nasce SHORT logo no preco do fecho - passo. Fechou SHORT, nasce LONG logo no preco do fecho + passo. Sem intervalo, sem espera, sem buraco no GRID. GRID sempre cheio.
-# 5. TRAVA IGUAL: trava 40% do passo, recuo 20%. Bateu na trava, fecha com lucro, nasce outra logo. Negativa nunca fecha a perda.
-# NAO MUDA: visual, 1 ACTIVE por lado, posicao gigante fora nao adota, PARAR = KILL, saldo vivo.
+# REGRAS:
+# 1. ENTRADA FIXA: No INICIAR, Ref fica marcada. GRID fixo: LONG Ref+passo, Ref+2*passo... SHORT Ref-passo, Ref-2*passo... Nenhum PENDING mexe para perseguir preco. Acabou cancelar+criar, acabou travar.
+# 2. TOCOU, VIROU ACTIVE: preco tocou na fixa, vira ACTIVE. Entrada = preco fixo.
+# 3. TRAVA ANTI-RECUO 2 TEMPOS: arma a 40% do passo, recuo 20% fecha com lucro. Se passar de 80% do passo, aperta recuo para 10% para nao deixar fugir lucro grande. Nunca fecha negativo. Negativa fica a espera.
+# 4. FECHOU, NASCEU NO MESMO SITIO: 1 fecha = 1 nasce no mesmo nivel fixo, mesmo lado, mesmo ref. GRID sempre cheio nos mesmos niveis.
+# 5. RECENTRAR POR BLOCOS: GRID fica fixo enquanto preco dentro do bloco. So quando preco foge mais de 5 passos do centro, recentra o GRID uma vez, tudo de uma vez, nao ordem a ordem.
+# 6. SO 2 ORDENS REAIS: So as 2 PENDING mais perto do preco (1 LONG + 1 SHORT) estao mesmo colocadas na Binance. As outras 18 ficam virtuais, so no bot. Quando preco se aproxima a 3 passos, coloca a de verdade. Quando afasta mais de 5 passos, cancela e volta a virtual. Menos ordens na corretora = menos erros, menos margem presa.
+# 7. LIMITE NEGATIVAS: max 2 negativas total, 1 por lado. Negativa nunca fecha a perda.
+# NAO MUDA: visual, 1 ACTIVE por lado, posicao gigante fora nao adota, PARAR = KILL, saldo vivo Operacao = inicio + fechados + vivo.
 import os, json, time, threading, random, hashlib, hmac, urllib.request, urllib.parse, urllib.error, base64, math
 from decimal import Decimal, ROUND_DOWN
 from datetime import datetime, timedelta, timezone
 from flask import Flask, request, jsonify, render_template_string
 app = Flask(__name__)
-DATA_FILE = "/tmp/nd_v6_agressiva.json"
+DATA_FILE = "/tmp/nd_v6_fixa_trava.json"
 def now(): return (datetime.utcnow() + timedelta(hours=1)).strftime("%H:%M:%S")
 def load(): return json.load(open(DATA_FILE)) if os.path.exists(DATA_FILE) else None
 def save(s): open(DATA_FILE,"w").write(json.dumps(s))
@@ -165,8 +167,6 @@ def calc_sz(price):
     contratos=math.floor(contratos/lotSz)*lotSz if lotSz>0 else contratos
     if contratos<minSz: contratos=minSz
     return fmt_sz(round(contratos,10), lotSz), round(contratos,10), lote
-def calc_sz_float(price):
-    s, f, _ = calc_sz(price); return f
 def okx_balance():
     d, err = okx_get("/api/v5/account/balance")
     if err: return None, err
@@ -524,21 +524,186 @@ def ex_kill():
     if (pend2 and len(pend2)>0) or (pos2 and len(pos2)>0):
         return False, f"KILL incompleto: ainda ha {len(pend2 or [])} limite(s) e {len(pos2 or [])} posicao(oes) na {corretora_atual()}. Fecha manual na corretora."
     return True, "KILL ok - nada aberto na corretora"
-def ex_move_pending(o, novo_ref):
-    # AGRESSIVA: cancela a velha e cria a nova logo no preco vivo. Sem esperar.
-    if executar_real() and corretora_atual() in ("OKX","Binance") and o.get("okx_ord_id"):
-        ok, err = ex_cancel_order(o.get("okx_ord_id"))
-        if not ok:
-            state["erro"]=f"Falha cancelar limite antiga {o['lado']} {o['ref']}: {err}"; log(f"MOVE BLOQUEADO cancel {err}"); return False
-        o["okx_ord_id"]=None
-    passo=state["settings"]["passo"] or 10
-    o["ref"]=novo_ref; o["entrada"]=novo_ref; o["alvo"]=round(novo_ref+passo,1) if o["lado"]=="LONG" else round(novo_ref-passo,1)
-    if executar_real() and corretora_atual() in ("OKX","Binance") and not state.get("encerramento"):
-        oid, err, sz_str = ex_place_limit(o["lado"], novo_ref)
-        if err:
-            state["erro"]=f"Falha criar nova limite {o['lado']} {novo_ref}: {err}"; log(f"MOVE FAIL place {err}"); o["okx_ord_id"]=None; return False
-        o["okx_ord_id"]=oid; o["sz"]=sz_str
+def mk_order(lado, ref, passo, origem):
+    alvo=round(ref+passo,1) if lado=="LONG" else round(ref-passo,1)
+    return {"id":f"{lado[0]}{int(time.time()*1000)%1000000}{len(state['orders'])}","lado":lado,"tipo":"PENDING","ref":round(ref,1),"entrada":round(ref,1),"alvo":alvo,"pnl":0.0,"falta_pts":0.0,"trava":"","flutuante":False,"congelada":False,"origem":origem,"best":None,"armado":False,"armado_em":None,"passou_alvo":False,"preco_fill":None,"okx_ord_id":None,"sz":None,"closing":False,"closing_em":None,"close_ord_id":None,"espelho":False,"virtual":True}
+def build_grid(price, passo):
+    orders=[]
+    for i in range(10):
+        orders.append(mk_order("LONG",price+(i+1)*passo,passo,"GRID"))
+        orders.append(mk_order("SHORT",price-(i+1)*passo,passo,"GRID"))
+    return orders
+def ensure_real_pending(price, passo):
+    # MELHORIA 6: So as 2 PENDING mais perto (1 LONG + 1 SHORT) estao na corretora. Resto virtual.
+    if not executar_real() or corretora_atual() not in ("OKX","Binance"): return
+    if state.get("encerramento"): return
+    for lado in ("LONG","SHORT"):
+        pend = sorted([x for x in state["orders"] if x["tipo"]=="PENDING" and x["lado"]==lado], key=lambda x: abs(x["ref"]-price))
+        if not pend: continue
+        perto = pend[0]
+        # Longe demais, volta a virtual
+        for o in pend[1:]:
+            if o.get("okx_ord_id") and abs(o["ref"]-price) > 5*passo:
+                ex_cancel_order(o.get("okx_ord_id")); o["okx_ord_id"]=None; o["virtual"]=True
+        # Perto, coloca de verdade se ainda for virtual e estiver a 3 passos
+        if perto.get("virtual") or not perto.get("okx_ord_id"):
+            if abs(perto["ref"]-price) <= 3*passo:
+                oid, err, sz_str = ex_place_limit(perto["lado"], perto["ref"])
+                if not err: perto["okx_ord_id"]=oid; perto["sz"]=sz_str; perto["virtual"]=False
+                else: log(f"ENSURE REAL falhou {perto['lado']} {perto['ref']}: {err}")
+        # Se o perto ja esta real mas outro ficou real por engano, cancela os outros
+        for o in pend[1:]:
+            if o.get("okx_ord_id") and abs(o["ref"]-price) <= 5*passo and o is not perto:
+                # Mantem so 1 real por lado. Os outros voltam a virtual se ainda nao tocaram.
+                ex_cancel_order(o.get("okx_ord_id")); o["okx_ord_id"]=None; o["virtual"]=True
+def recentrar_se_preciso(price, passo):
+    # MELHORIA 5: So recentra quando preco foge mais de 5 passos do centro. Uma vez, tudo de uma vez.
+    ref = state.get("ref") or price
+    if abs(price-ref) <= 5*passo: return
+    log(f"RECENTRAR: preco {price} fugiu {abs(price-ref):.1f} da Ref {ref} (>5 passos). GRID novo a volta de {price}")
+    if executar_real() and corretora_atual() in ("OKX","Binance"):
+        for o in list(state["orders"]):
+            if o["tipo"]=="PENDING" and o.get("okx_ord_id"):
+                ex_cancel_order(o.get("okx_ord_id")); o["okx_ord_id"]=None
+    # Mantem ACTIVE como estao. Recria so PENDING fixos a volta do novo centro.
+    ativos = [o for o in state["orders"] if o["tipo"]=="ACTIVE"]
+    novos = build_grid(price, passo)
+    state["orders"] = ativos + novos
+    state["ref"] = price
+    # Coloca logo as 2 mais perto
+    ensure_real_pending(price, passo)
+def repor_grid(price, passo):
+    # FIXA: repoe a volta da Ref fixa, nao do preco vivo. So falta, sem mexer nos que ja existem.
+    falta = total_max() - len(state["orders"])
+    if falta<=0: return
+    criadas=0
+    k=1
+    while criadas<falta and k<=20:
+        for lado in ("LONG","SHORT"):
+            if criadas>=falta: break
+            ref = round(state["ref"] + k*passo,1) if lado=="LONG" else round(state["ref"] - k*passo,1)
+            ja = any(o["tipo"]=="PENDING" and o["lado"]==lado and abs(o["ref"]-ref) < passo for o in state["orders"])
+            if ja: continue
+            novo = mk_order(lado, ref, passo, "REPOSTO")
+            state["orders"].append(novo); criadas+=1
+        k+=1
+    if criadas>0: log(f"GRID REPOSTO +{criadas} a volta da Ref fixa {state['ref']}")
+def total_max(): return int(state["settings"].get("total_ordens") or 20)
+def saldo_livre(): return round(state["saldo_op"]-state.get("em_uso",0),4)
+def count_negativas():
+    ativos=[x for x in state["orders"] if x["tipo"]=="ACTIVE"]
+    neg=[x for x in ativos if x.get("pnl",0)<0]
+    return neg, [x for x in neg if x["lado"]=="LONG"], [x for x in neg if x["lado"]=="SHORT"]
+def pode_abrir_lado(lado):
+    neg, neg_long, neg_short = count_negativas()
+    if len(neg)>=MAX_NEG_TOTAL: return False
+    if lado=="LONG" and len(neg_long)>=MAX_NEG_LADO: return False
+    if lado=="SHORT" and len(neg_short)>=MAX_NEG_LADO: return False
     return True
+def add_order_keep_cap(new_o):
+    if state.get("encerramento"): return False
+    if len(state["orders"])>=total_max():
+        pend=[x for x in state["orders"] if x["tipo"]=="PENDING"]
+        if pend:
+            far=max(pend, key=lambda x: abs(x["ref"]-state["price"]))
+            if executar_real() and corretora_atual() in ("OKX","Binance") and far.get("okx_ord_id"): ex_cancel_order(far.get("okx_ord_id"))
+            state["orders"].remove(far)
+        else: return False
+    state["orders"].append(new_o); return True
+def estimar_pnl(o, exit_price):
+    passo=state["settings"]["passo"] or 10
+    mov=(exit_price-o["ref"]) if o["lado"]=="LONG" else (o["ref"]-exit_price)
+    valor=min(float(state["settings"].get("margem") or 5.0),5.0); taxa=valor*0.00055*2
+    pnl_bruto=round((mov/passo)*float(state["settings"].get("lucro_op") or 5)*0.05,4) if passo else 0.0
+    if mov<0: pnl_bruto=round(mov*0.0015,4)
+    return round(pnl_bruto-taxa,4)
+def calc_falta(o, price, passo):
+    if o["tipo"]=="PENDING":
+        return round(abs(o["ref"]-price),1)
+    if o["tipo"]=="ACTIVE":
+        mov=(price-o["ref"]) if o["lado"]=="LONG" else (o["ref"]-price)
+        if mov<0: return round(abs(mov),1)
+        return round(max(0, passo-mov),1)
+    return 0.0
+def qty_esperado(price):
+    try:
+        if corretora_atual()=="Binance":
+            _, q = binance_qty(price or state["price"] or 60000); return q
+        if corretora_atual()=="OKX":
+            _, q, _ = calc_sz(price or state["price"] or 60000); return q
+    except: pass
+    return 0.001
+def sync_positions(price, passo):
+    if not executar_real() or corretora_atual() not in ("OKX","Binance"): return
+    pos_list, err = ex_get_positions()
+    if err: return
+    pos_por_lado = {p["lado"]: p for p in (pos_list or [])}
+    for o in list(state["orders"]):
+        if o["tipo"]=="ACTIVE" and o["lado"] not in pos_por_lado and not o.get("closing"):
+            pnl_final = round(float(o.get("pnl") or 0),4)
+            log(f"FECHO POR FORA {o['lado']} {o['ref']} pnl {pnl_final} - Binance fechou, bot conta")
+            try: state["orders"].remove(o)
+            except: pass
+            state["pnl_acumulado"]=round(state.get("pnl_acumulado",0)+pnl_final,4)
+            if pnl_final>0: state["cofre_resgate"]=round(state.get("cofre_resgate",0)+pnl_final,4)
+            if o["lado"]=="LONG": state["pnl_long"]=round(state.get("pnl_long",0)+pnl_final,4)
+            else: state["pnl_short"]=round(state.get("pnl_short",0)+pnl_final,4)
+            state["history"].insert(0, {"lado":o["lado"],"entrada":o["ref"],"saida":price,"pnl":round(pnl_final,2),"motivo":"Fecho Binance","hora":now()})
+            state["history"]=state["history"][:200]
+            if not state.get("encerramento"):
+                nova = mk_order(o["lado"], o["ref"], passo, "REPOSTO-FECHO")
+                if add_order_keep_cap(nova): pass
+    for lado, p in pos_por_lado.items():
+        upl_corr=float(p["upl"] or 0)
+        entry_corr=float(p["entry"] or 0)
+        qty_corr=float(p["qty"] or 0)
+        ativos=[x for x in state["orders"] if x["tipo"]=="ACTIVE" and x["lado"]==lado]
+        if not ativos:
+            q_esp = qty_esperado(price)
+            if q_esp>0 and qty_corr > q_esp*5:
+                if not state.get("_aviso_gigante_"+lado):
+                    state["_aviso_gigante_"+lado]=True
+                    state["erro"]=f"Posicao {lado} de {qty_corr} na corretora NAO e do bot (bot usa ~{q_esp}). Nao adotada."
+                    log(f"POSICAO GIGANTE IGNORADA {lado} qty {qty_corr} vs bot {q_esp}")
+                continue
+            state["_aviso_gigante_"+lado]=False
+            novo = mk_order(lado, entry_corr or price, passo, "ADOTADA")
+            novo["tipo"]="ACTIVE"; novo["preco_fill"]=entry_corr or price; novo["best"]=entry_corr or price
+            novo["pnl"]=round(upl_corr,4)
+            novo["sz"]=f"{qty_corr:.3f}" if corretora_atual()=="Binance" else str(qty_corr)
+            novo["espelho"]=True; novo["trava"]="ADOTADA DA CORRETORA"; novo["virtual"]=False
+            if len(state["orders"]) >= total_max():
+                pend=[x for x in state["orders"] if x["tipo"]=="PENDING"]
+                if pend:
+                    far=max(pend, key=lambda x: abs(x["ref"]-price))
+                    if executar_real() and corretora_atual() in ("OKX","Binance") and far.get("okx_ord_id"): ex_cancel_order(far.get("okx_ord_id"))
+                    try: state["orders"].remove(far)
+                    except: pass
+                    log(f"ADOTADA furou teto, tirou PENDING longe {far['lado']} {far['ref']}")
+                else:
+                    log(f"ADOTADA BLOQUEADA sem PENDING para tirar {lado} qty {qty_corr}")
+                    continue
+            state["orders"].append(novo)
+            log(f"ADOTADA {lado} qty {qty_corr} entry {entry_corr} UPL {upl_corr}")
+            continue
+        if len(ativos)>1:
+            keep = ativos[0]
+            for extra in ativos[1:]:
+                log(f"FUSAO ACTIVE duplicada {extra['lado']} {extra['ref']} -> fica {keep['ref']}")
+                try: state["orders"].remove(extra)
+                except: pass
+            ativos=[keep]
+        a = ativos[0]
+        a["pnl"]=round(upl_corr,4)
+        if entry_corr:
+            a["ref"]=round(entry_corr,1); a["entrada"]=round(entry_corr,1)
+            a["alvo"]=round(entry_corr+passo,1) if lado=="LONG" else round(entry_corr-passo,1)
+        a["sz"]=f"{qty_corr:.3f}" if corretora_atual()=="Binance" else str(qty_corr)
+        a["preco_fill"]=entry_corr or a.get("preco_fill")
+    state["usdt_upl"]=round(sum(float(p.get("upl") or 0) for p in pos_list or []),4)
+    vivo = round(sum(o.get("pnl",0) for o in state["orders"] if o["tipo"]=="ACTIVE"),4)
+    state["saldo_op"]=round(state.get("saldo_op_inicio",25.0)+state.get("pnl_acumulado",0)+vivo,4)
+    state["cofre_op"]=round(state.get("pnl_acumulado",0)+vivo,4)
 def ex_close_market_once(o, price):
     if o.get("closing"): return None, "JA A FECHAR"
     pnl_pre = float(o.get("pnl") or 0)
@@ -605,172 +770,6 @@ def ex_close_market_once(o, price):
             return {"fill_px":price,"fee":0.0,"pnl_real":pnl_real,"ord_id":str(d.get("orderId") or "")}, None
         break
     return None, "Sem execucao"
-def mk_order(lado, ref, passo, origem):
-    alvo=round(ref+passo,1) if lado=="LONG" else round(ref-passo,1)
-    return {"id":f"{lado[0]}{int(time.time()*1000)%1000000}{len(state['orders'])}","lado":lado,"tipo":"PENDING","ref":round(ref,1),"entrada":round(ref,1),"alvo":alvo,"pnl":0.0,"falta_pts":0.0,"trava":"","flutuante":True,"congelada":False,"origem":origem,"best":None,"armado":False,"armado_em":None,"passou_alvo":False,"preco_fill":None,"okx_ord_id":None,"sz":None,"closing":False,"closing_em":None,"close_ord_id":None,"espelho":False}
-def build_grid(price, passo):
-    orders=[]
-    for i in range(10):
-        orders.append(mk_order("LONG",price+(i+1)*passo,passo,"GRID"))
-        orders.append(mk_order("SHORT",price-(i+1)*passo,passo,"GRID"))
-    return orders
-def limpar_quase_duplicados(price, passo):
-    removidos=0
-    for lado in ("LONG","SHORT"):
-        pend = sorted([x for x in state["orders"] if x["tipo"]=="PENDING" and x["lado"]==lado], key=lambda x: x["ref"])
-        i=0
-        while i < len(pend)-1:
-            a=pend[i]; b=pend[i+1]
-            if abs(b["ref"]-a["ref"]) < (passo*0.5):
-                longe = a if abs(a["ref"]-price) > abs(b["ref"]-price) else b
-                if executar_real() and corretora_atual() in ("OKX","Binance") and longe.get("okx_ord_id"):
-                    ex_cancel_order(longe.get("okx_ord_id"))
-                try: state["orders"].remove(longe)
-                except: pass
-                pend.remove(longe); removidos+=1
-                continue
-            i+=1
-    if removidos>0: log(f"LIMPOU {removidos} quase-duplicados")
-def repor_grid(price, passo):
-    # AGRESSIVA: repoe a volta do PRECO VIVO, nao da Ref fixa. GRID sempre colado.
-    falta = total_max() - len(state["orders"])
-    if falta<=0: return
-    criadas=0
-    k=1
-    while criadas<falta and k<=20:
-        for lado in ("LONG","SHORT"):
-            if criadas>=falta: break
-            ref = round(price + k*passo,1) if lado=="LONG" else round(price - k*passo,1)
-            ja = any(o["tipo"]=="PENDING" and o["lado"]==lado and abs(o["ref"]-ref) < passo for o in state["orders"])
-            if ja: continue
-            novo = mk_order(lado, ref, passo, "REPOSTO")
-            state["orders"].append(novo); criadas+=1
-            if executar_real() and corretora_atual() in ("OKX","Binance") and not state.get("encerramento"):
-                oid, err, sz_str = ex_place_limit(novo["lado"], novo["ref"])
-                if not err: novo["okx_ord_id"]=oid; novo["sz"]=sz_str
-                else: log(f"REPOR GRID falhou criar {novo['lado']} {novo['ref']}: {err}")
-        k+=1
-    if criadas>0: log(f"GRID REPOSTO +{criadas} a volta do preco vivo {price}")
-def total_max(): return int(state["settings"].get("total_ordens") or 20)
-def saldo_livre(): return round(state["saldo_op"]-state.get("em_uso",0),4)
-def count_negativas():
-    ativos=[x for x in state["orders"] if x["tipo"]=="ACTIVE"]
-    neg=[x for x in ativos if x.get("pnl",0)<0]
-    return neg, [x for x in neg if x["lado"]=="LONG"], [x for x in neg if x["lado"]=="SHORT"]
-def pode_abrir_lado(lado):
-    neg, neg_long, neg_short = count_negativas()
-    if len(neg)>=MAX_NEG_TOTAL: return False
-    if lado=="LONG" and len(neg_long)>=MAX_NEG_LADO: return False
-    if lado=="SHORT" and len(neg_short)>=MAX_NEG_LADO: return False
-    return True
-def add_order_keep_cap(new_o):
-    if state.get("encerramento"): return False
-    if len(state["orders"])>=total_max():
-        pend=[x for x in state["orders"] if x["tipo"]=="PENDING"]
-        if pend:
-            far=max(pend, key=lambda x: abs(x["ref"]-state["price"]))
-            if executar_real() and corretora_atual() in ("OKX","Binance") and far.get("okx_ord_id"): ex_cancel_order(far.get("okx_ord_id"))
-            state["orders"].remove(far)
-        else: return False
-    state["orders"].append(new_o); return True
-def estimar_pnl(o, exit_price):
-    passo=state["settings"]["passo"] or 10
-    mov=(exit_price-o["ref"]) if o["lado"]=="LONG" else (o["ref"]-exit_price)
-    valor=min(float(state["settings"].get("margem") or 5.0),5.0); taxa=valor*0.00055*2
-    pnl_bruto=round((mov/passo)*float(state["settings"].get("lucro_op") or 5)*0.05,4) if passo else 0.0
-    if mov<0: pnl_bruto=round(mov*0.0015,4)
-    return round(pnl_bruto-taxa,4)
-def calc_falta(o, price, passo):
-    if o["tipo"]=="PENDING":
-        return round(abs(o["ref"]-price),1)
-    if o["tipo"]=="ACTIVE":
-        mov=(price-o["ref"]) if o["lado"]=="LONG" else (o["ref"]-price)
-        if mov<0: return round(abs(mov),1)
-        return round(max(0, passo-mov),1)
-    return 0.0
-def qty_esperado(price):
-    try:
-        if corretora_atual()=="Binance":
-            _, q = binance_qty(price or state["price"] or 60000); return q
-        if corretora_atual()=="OKX":
-            _, q, _ = calc_sz(price or state["price"] or 60000); return q
-    except: pass
-    return 0.001
-def sync_positions(price, passo):
-    if not executar_real() or corretora_atual() not in ("OKX","Binance"): return
-    pos_list, err = ex_get_positions()
-    if err: return
-    pos_por_lado = {p["lado"]: p for p in (pos_list or [])}
-    for o in list(state["orders"]):
-        if o["tipo"]=="ACTIVE" and o["lado"] not in pos_por_lado and not o.get("closing"):
-            pnl_final = round(float(o.get("pnl") or 0),4)
-            log(f"FECHO POR FORA {o['lado']} {o['ref']} pnl {pnl_final} - Binance fechou, bot conta")
-            try: state["orders"].remove(o)
-            except: pass
-            state["pnl_acumulado"]=round(state.get("pnl_acumulado",0)+pnl_final,4)
-            if pnl_final>0: state["cofre_resgate"]=round(state.get("cofre_resgate",0)+pnl_final,4)
-            if o["lado"]=="LONG": state["pnl_long"]=round(state.get("pnl_long",0)+pnl_final,4)
-            else: state["pnl_short"]=round(state.get("pnl_short",0)+pnl_final,4)
-            state["history"].insert(0, {"lado":o["lado"],"entrada":o["ref"],"saida":price,"pnl":round(pnl_final,2),"motivo":"Fecho Binance","hora":now()})
-            state["history"]=state["history"][:200]
-            # AGRESSIVA: fechou por fora, nasce logo outra no mesmo segundo
-            if not state.get("encerramento"):
-                nova = born_opposite(price, o["lado"], passo)
-                if add_order_keep_cap(nova):
-                    if executar_real() and corretora_atual() in ("OKX","Binance"):
-                        oid, err2, sz_str = ex_place_limit(nova["lado"], nova["ref"])
-                        if not err2: nova["okx_ord_id"]=oid; nova["sz"]=sz_str
-    for lado, p in pos_por_lado.items():
-        upl_corr=float(p["upl"] or 0)
-        entry_corr=float(p["entry"] or 0)
-        qty_corr=float(p["qty"] or 0)
-        ativos=[x for x in state["orders"] if x["tipo"]=="ACTIVE" and x["lado"]==lado]
-        if not ativos:
-            q_esp = qty_esperado(price)
-            if q_esp>0 and qty_corr > q_esp*5:
-                if not state.get("_aviso_gigante_"+lado):
-                    state["_aviso_gigante_"+lado]=True
-                    state["erro"]=f"Posicao {lado} de {qty_corr} na corretora NAO e do bot (bot usa ~{q_esp}). Nao adotada."
-                    log(f"POSICAO GIGANTE IGNORADA {lado} qty {qty_corr} vs bot {q_esp}")
-                continue
-            state["_aviso_gigante_"+lado]=False
-            novo = mk_order(lado, entry_corr or price, passo, "ADOTADA")
-            novo["tipo"]="ACTIVE"; novo["preco_fill"]=entry_corr or price; novo["best"]=entry_corr or price
-            novo["pnl"]=round(upl_corr,4)
-            novo["sz"]=f"{qty_corr:.3f}" if corretora_atual()=="Binance" else str(qty_corr)
-            novo["espelho"]=True; novo["trava"]="ADOTADA DA CORRETORA"
-            if len(state["orders"]) >= total_max():
-                pend=[x for x in state["orders"] if x["tipo"]=="PENDING"]
-                if pend:
-                    far=max(pend, key=lambda x: abs(x["ref"]-price))
-                    if executar_real() and corretora_atual() in ("OKX","Binance") and far.get("okx_ord_id"): ex_cancel_order(far.get("okx_ord_id"))
-                    try: state["orders"].remove(far)
-                    except: pass
-                    log(f"ADOTADA furou teto, tirou PENDING longe {far['lado']} {far['ref']}")
-                else:
-                    log(f"ADOTADA BLOQUEADA sem PENDING para tirar {lado} qty {qty_corr}")
-                    continue
-            state["orders"].append(novo)
-            log(f"ADOTADA {lado} qty {qty_corr} entry {entry_corr} UPL {upl_corr}")
-            continue
-        if len(ativos)>1:
-            keep = ativos[0]
-            for extra in ativos[1:]:
-                log(f"FUSAO ACTIVE duplicada {extra['lado']} {extra['ref']} -> fica {keep['ref']}")
-                try: state["orders"].remove(extra)
-                except: pass
-            ativos=[keep]
-        a = ativos[0]
-        a["pnl"]=round(upl_corr,4)
-        if entry_corr:
-            a["ref"]=round(entry_corr,1); a["entrada"]=round(entry_corr,1)
-            a["alvo"]=round(entry_corr+passo,1) if lado=="LONG" else round(entry_corr-passo,1)
-        a["sz"]=f"{qty_corr:.3f}" if corretora_atual()=="Binance" else str(qty_corr)
-        a["preco_fill"]=entry_corr or a.get("preco_fill")
-    state["usdt_upl"]=round(sum(float(p.get("upl") or 0) for p in pos_list or []),4)
-    vivo = round(sum(o.get("pnl",0) for o in state["orders"] if o["tipo"]=="ACTIVE"),4)
-    state["saldo_op"]=round(state.get("saldo_op_inicio",25.0)+state.get("pnl_acumulado",0)+vivo,4)
-    state["cofre_op"]=round(state.get("pnl_acumulado",0)+vivo,4)
 def close_order(o, exit_price, motivo, pnl_forcado=None):
     if executar_real() and corretora_atual() in ("OKX","Binance") and pnl_forcado is None:
         pnl_est = float(o.get("pnl") or 0)
@@ -829,9 +828,6 @@ def close_resgate(o, price):
         try: state["orders"].remove(o)
         except: pass
         log(f"RESGATE OK custo {custo_total} cofre restante {state['cofre_resgate']}"); return True
-def born_opposite(close_price, lado_fechado, passo):
-    if lado_fechado=="LONG": return mk_order("SHORT",round(close_price-passo,1),passo,"REBAL")
-    else: return mk_order("LONG",round(close_price+passo,1),passo,"REBAL")
 def try_rescue_close(price):
     neg, _, _ = count_negativas()
     if not neg: return
@@ -844,22 +840,15 @@ def bot_loop():
             if p>0:
                 state["prev_price"]=state.get("price") or p
                 state["price"]=p; state["last_update"]=now()
-                # AGRESSIVA: Ref viva = preco vivo, a cada tick
-                state["ref"]=p
+                # FIXA: Ref NAO segue preco. So muda no INICIAR ou no recentrar por blocos.
             if state["running"] and state["price"]>0:
                 if executar_real() and state.get("saldo_conta_real") is None:
                     state["erro"]="SEM LEITURA DE SALDO - PARADO"; time.sleep(2); continue
-                price=state["price"]; prev=state.get("prev_price") or price; passo=state["settings"]["passo"] or 10; orders=state["orders"]
-                subindo = price > prev
-                descendo = price < prev
+                price=state["price"]; passo=state["settings"]["passo"] or 10; orders=state["orders"]
                 sync_positions(price, passo)
-                limpar_quase_duplicados(price, passo)
-                seen=set(); uniq=[]
-                for o in state["orders"]:
-                    k=(o["lado"],o["ref"],o["tipo"])
-                    if k in seen: continue
-                    seen.add(k); uniq.append(o)
-                state["orders"]=uniq[:total_max()]; orders=state["orders"]
+                # MELHORIA 5: recentra so se fugiu mais de 5 passos
+                recentrar_se_preciso(price, passo)
+                orders=state["orders"]
                 if not state.get("encerramento") and len(state["orders"])<total_max():
                     repor_grid(price, passo)
                     orders=state["orders"]
@@ -868,56 +857,35 @@ def bot_loop():
                 mn=margem_necessaria()
                 for o in list(orders):
                     o["falta_pts"]=calc_falta(o, price, passo)
-                # AGRESSIVA PINCA: lado que acompanha SALTA LOGO para o preco vivo. Sem andar 10 em 10.
-                # Subindo: LONG espera, SHORT salta logo. Descendo: SHORT espera, LONG salta logo.
-                # Se preco parado (subindo==False e descendo==False), nao mexe nenhum.
-                if subindo:
-                    for o in orders:
-                        if o["tipo"]=="PENDING" and o["lado"]=="LONG": o["congelada"]=True
-                        if o["tipo"]=="PENDING" and o["lado"]=="SHORT": o["congelada"]=False
-                    shorts_sorted=sorted([x for x in orders if x["lado"]=="SHORT" and x["tipo"]=="PENDING" and not x.get("congelada")], key=lambda x: x["ref"], reverse=True)
-                    for idx, o in enumerate(shorts_sorted):
-                        novo=round(price-(idx+1)*passo,1)
-                        # AGRESSIVA: salta logo, mesmo que seja 100 de salto. Sem limite de 0.1.
-                        if abs(novo-o["ref"])>0.1:
-                            if executar_real() and corretora_atual() in ("OKX","Binance"): ex_move_pending(o, novo)
-                            else: o["ref"]=novo; o["entrada"]=novo; o["alvo"]=round(novo-passo,1)
-                elif descendo:
-                    for o in orders:
-                        if o["tipo"]=="PENDING" and o["lado"]=="SHORT": o["congelada"]=True
-                        if o["tipo"]=="PENDING" and o["lado"]=="LONG": o["congelada"]=False
-                    longs_sorted=sorted([x for x in orders if x["lado"]=="LONG" and x["tipo"]=="PENDING" and not x.get("congelada")], key=lambda x: x["ref"])
-                    for idx, o in enumerate(longs_sorted):
-                        novo=round(price+(idx+1)*passo,1)
-                        if abs(novo-o["ref"])>0.1:
-                            if executar_real() and corretora_atual() in ("OKX","Binance"): ex_move_pending(o, novo)
-                            else: o["ref"]=novo; o["entrada"]=novo; o["alvo"]=round(novo+passo,1)
+                # FIXA: NENHUM PENDING mexe. Sem Pinca, sem perseguir preco.
+                # MELHORIA 6: so as 2 mais perto ficam reais na corretora
+                ensure_real_pending(price, passo)
                 for o in list(orders):
                     if o["tipo"]=="PENDING":
                         if state.get("encerramento"): continue
                         toca=(o["lado"]=="LONG" and price>=o["ref"]) or (o["lado"]=="SHORT" and price<=o["ref"])
                         if toca:
                             if not pode_abrir_lado(o["lado"]):
-                                o["congelada"]=False; continue
+                                continue
                             if saldo_livre()>=mn:
                                 if executar_real() and corretora_atual() in ("OKX","Binance"):
-                                    pass
+                                    # Se era virtual, nao tinha ordem real. A ativacao vem do sync_positions na proxima volta.
+                                    # Em PAPEL ativa logo abaixo. Em REAL, deixa o sync adotar.
+                                    if o.get("okx_ord_id"):
+                                        pass
+                                    else:
+                                        # PENDING virtual tocou: cria ACTIVE virtual ate sync confirmar, mas nao duplica.
+                                        # Marca para sync adotar na proxima volta, nao cria ACTIVE agora.
+                                        continue
                                 else:
                                     slip=random.uniform(0.5,1); fill=round(price+slip,1) if o["lado"]=="LONG" else round(price-slip,1)
-                                    o["tipo"]="ACTIVE"; o["preco_fill"]=fill; o["best"]=fill; o["armado"]=False; o["armado_em"]=None
+                                    o["tipo"]="ACTIVE"; o["preco_fill"]=fill; o["best"]=fill; o["armado"]=False; o["armado_em"]=None; o["virtual"]=False
                                     if corretora_atual()=="Binance": s_str,_=binance_qty(fill); o["sz"]=s_str
                                     else: s_str,_,_=calc_sz(fill); o["sz"]=s_str
-                                # AGRESSIVA: tocou, nasce logo outra PENDING no mesmo segundo, sem esperar
-                                if not state.get("encerramento"):
-                                    novo_pend=mk_order(o["lado"], round(price+passo,1) if o["lado"]=="LONG" else round(price-passo,1), passo, "FLUT")
-                                    if add_order_keep_cap(novo_pend):
-                                        if executar_real() and corretora_atual() in ("OKX","Binance"):
-                                            oid, err, sz_str = ex_place_limit(novo_pend["lado"], novo_pend["ref"])
-                                            if not err: novo_pend["okx_ord_id"]=oid; novo_pend["sz"]=sz_str
-                                            else:
-                                                try: state["orders"].remove(novo_pend)
-                                                except: pass
-                                                state["erro"]=f"Falha criar nova limite {novo_pend['lado']} {novo_pend['ref']}: {err}"
+                                    # FIXA: tocou, nasce logo outra no MESMO nivel fixo, sem esperar
+                                    if not state.get("encerramento"):
+                                        novo_pend=mk_order(o["lado"], o["ref"], passo, "REPOSTO-FIXO")
+                                        if add_order_keep_cap(novo_pend): pass
                 for o in list(orders):
                     if o["tipo"]=="ACTIVE":
                         if o.get("closing"): continue
@@ -933,23 +901,24 @@ def bot_loop():
                                 else: o["best"]=min(o["best"],price)
                             passou=(price>=o["alvo"]) if o["lado"]=="LONG" else (price<=o["alvo"])
                             if passou: o["passou_alvo"]=True
-                            if mov2/passo>=0.40 and not o.get("armado"): o["armado"]=True; o["armado_em"]=price
+                            # TRAVA ANTI-RECUO 2 TEMPOS: arma 40%, recuo 20%. Se passar 80%, recuo aperta para 10%.
+                            if mov2/passo>=0.40 and not o.get("armado"): o["armado"]=True; o["armado_em"]=price; o["trava"]="ARMADA 40%"
                             if o.get("armado") and o.get("best") is not None:
-                                recuo=abs(price-o["best"]); limite=0.20*passo
+                                recuo_pct = 0.10 if (mov2/passo>=0.80) else 0.20
+                                recuo=abs(price-o["best"]); limite=recuo_pct*passo
+                                o["trava"]=f"ARMADA recuo {int(recuo_pct*100)}% (lim {limite:.1f})"
                                 if recuo>=limite:
                                     pnl_est=float(o.get("pnl") or 0)
                                     if pnl_est<=0: continue
-                                    res=close_order(o,price,"Trava")
+                                    ref_fechada=o["ref"]; lado_fechado=o["lado"]
+                                    res=close_order(o,price,"Trava Anti-Recuo")
                                     if res is None: continue
                                     if res=="AGUARDAR": continue
                                     orders.remove(o)
-                                    # AGRESSIVA: fechou, nasce logo no mesmo segundo
+                                    # FIXA: fechou, nasce no MESMO nivel fixo, mesmo lado
                                     if not state.get("encerramento"):
-                                        nova = born_opposite(price,o["lado"],passo)
-                                        if add_order_keep_cap(nova):
-                                            if executar_real() and corretora_atual() in ("OKX","Binance"):
-                                                oid, err, sz_str = ex_place_limit(nova["lado"], nova["ref"])
-                                                if not err: nova["okx_ord_id"]=oid; nova["sz"]=sz_str
+                                        nova = mk_order(lado_fechado, ref_fechada, passo, "REPOSTO-FIXO")
+                                        if add_order_keep_cap(nova): pass
                                     break
                 try_rescue_close(price)
                 if state.get("encerramento"):
@@ -1040,13 +1009,14 @@ def toggle():
         state["ref"]=state["price"]; state["saldo_op_inicio"]=state["settings"]["saldo_op"]; state["saldo_op"]=state["settings"]["saldo_op"]; state["cofre_op"]=0.0; state["cofre_resgate"]=0.0; state["pnl_acumulado"]=0.0; state["pnl_long"]=0.0; state["pnl_short"]=0.0; state["encerramento"]=False; state["alvo_total"]=alvo_total(); state["erro"]=""
         state["orders"]=build_grid(state["ref"], state["settings"]["passo"]); state["history"]=[]
         if executar_real() and corretora_atual() in ("OKX","Binance"):
-            for o in state["orders"]:
-                oid, err, sz_str = ex_place_limit(o["lado"], o["ref"])
-                if not err: o["okx_ord_id"]=oid; o["sz"]=sz_str
-                else:
-                    state["erro"]=f"Falha criar {o['lado']} {o['ref']}: {err}"
-                    log(f"GRID PLACE FAIL {err}")
-            state["orders"]=[o for o in state["orders"] if o.get("okx_ord_id")]
+            # FIXA: no INICIAR coloca so as 2 mais perto. Resto fica virtual.
+            for lado in ("LONG","SHORT"):
+                cand = sorted([o for o in state["orders"] if o["lado"]==lado], key=lambda x: abs(x["ref"]-state["price"]))
+                if cand:
+                    o=cand[0]
+                    oid, err, sz_str = ex_place_limit(o["lado"], o["ref"])
+                    if not err: o["okx_ord_id"]=oid; o["sz"]=sz_str; o["virtual"]=False
+                    else: state["erro"]=f"Falha criar {o['lado']} {o['ref']}: {err}"; log(f"GRID PLACE FAIL {err}")
         try: okx_lote()
         except: pass
         state["execucao"]=f"{corretora_atual()} {'DEMO' if is_teste() else 'REAL'}" if executar_real() else "PAPEL"
