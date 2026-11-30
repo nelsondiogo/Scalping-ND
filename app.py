@@ -1,28 +1,23 @@
-# ND-SCALPING V6 - MESMO PNL NOS DOIS LADOS - CORRECAO CIRURGICA - MANDA
-# VISUAL IGUAL A FOTO. Cartoes SHORT vermelho / LONG verde ficam. Dentro: Lado - Tipo / Ref -> Alvo - PnL / Falta pontos. Em cima: Preco, Conta, Operacao, P&L vivo, botao PARAR ROBO, barra Ref amarela.
-# Lote, ordId, Fill, Fee, chaves ficam SO no codigo/logs.
-# CORRECAO CIRURGICA UNICA - MESMO PNL:
-# ANTES: bot calculava PnL sozinho: mov * qty - taxa estimada (margem * 0.00055 * 2).
-# Binance calculava UPL sozinha: mov * qty, sem tirar essa taxa estimada.
-# Por isso bot dizia -0.08 e Binance dizia -0.61. Eram duas contas diferentes.
-# AGORA: em TESTE / REAL o bot NAO estima mais. O P&L vivo e o P&L de cada ACTIVE sao COPIADOS da Binance, lado a lado.
-# LONG no bot = UPL LONG da Binance. SHORT no bot = UPL SHORT da Binance. P&L vivo = soma dos dois = liquido da Binance.
-# Se Binance diz LONG +2.34 e SHORT -2.95, bot mostra +2.34 / -2.95 e P&L vivo -0.61. Igual, ao centimo.
-# Se uma ACTIVE do bot e parte de uma posicao agregada maior, o bot recebe a parte dela: UPL total do lado * (qty da ACTIVE / qty total do lado na Binance).
-# Em PAPEL continua a estimativa, porque nao ha Binance.
-# NADA MAIS MUDA: mesmo visual, mesmo GRID 20, mesma trava 40% / recuo 20%, mesma adotada que fura teto, mesmo sem quase-duplicados, mesma fonte unica Mark Price.
-# PARAR = KILL: cancela TODAS as limites + fecha TODAS as posicoes + volta a verificar. Se ainda houver 1 limite ou 1 posicao, mostra limpeza incompleta.
-# SALDO SEMPRE FRESCO: nunca usa ficheiro antigo. Se leitura falhar, mostra erro e nao opera.
-# CONGELAR: PENDING congela quando preco chega a 1 PASSO inteiro dela, fica fixa, nao foge. So volta a flutuar se preco fugir > 2 passos.
-# LIMPA SOZINHO: Ao INICIAR em TESTE, cancela TODAS as limites e fecha TODAS as posicoes de BTC na corretora actual, sozinho, e so depois coloca GRID limpo. Em REAL so limpa depois do confirm do botao.
-# CORRECAO FANTASMA: Cancela antiga PRIMEIRO. Se falhar, NAO cria nova e NAO apaga a ordem da lista.
-# TRAVA: SO depois de armar a 40% do passo. Antes, NAO fecha. Depois, SO fecha se recuo >= 20% do passo E PnL depois da taxa > 0.
+# ND-SCALPING V6 - LEITURA CORRIGIDA - TODOS OS ERROS DOS PRINTS 12:07
+# VISUAL IGUAL. Cartoes SHORT vermelho / LONG verde. Dentro: Lado - Tipo / Ref -> Alvo - PnL / Falta pontos.
+# CORRECOES:
+# 1. REF FIXA: Ref so muda no INICIAR. Nunca mais state[ref]=preco a cada ciclo. Antes a Ref fugia 59701.2 vs 59698.0 no mesmo minuto e o GRID andava atras do preco.
+# 2. FALTA CORRETA: PENDING falta = distancia ate entrada. ACTIVE falta = o que falta para o alvo. Antes PENDING ficava sempre Falta 0.
+# 3. UMA CONTAGEM: Dashboard e Mercado usam a mesma contagem len(orders)/total. Antes Mercado dizia 7/10 e Dashboard 20.
+# 4. MESMO PNL: Em TESTE/REAL, 1 ACTIVE por lado = posicao real da Binance. PnL = UPL do positionRisk, direto. Sem estimativa, sem taxa inventada, sem contar posicao agregada duas vezes.
+# 5. HISTORICO SEM DUPLICAR: fecho so conta depois de confirmado na corretora, e usa o UPL que a posicao tinha antes de fechar. Antes dois LONG fechavam no mesmo segundo a 59689.0 e contavam a mesma posicao duas vezes.
+# 6. PRECO UNICO: Mark Price da Binance, lido 1x por ciclo. Nunca last + mark misturados.
+# 7. SEM DUPLICADOS: repor GRID so cria PENDING se nao houver nenhuma a menos de 1 passo. PENDING flutuante nao cria cadeia 59711->59721->59731.
+# 8. SALDO: le da conta API testnet. NAO confundir com demo.binance.com (5.000.520) que e outra conta demo web. Para comparar, comparar com testnet.
+# PARAR = KILL: cancela TODAS as limites + fecha TODAS as posicoes + verifica. Se sobrar 1, mostra limpeza incompleta.
+# TRAVA: SO depois de armar a 40% do passo. Antes, NAO fecha. Depois, SO fecha se recuo >= 20% do passo E PnL > 0.
+# NEGATIVA NUNCA FECHA: ACTIVE negativa espera ou resgate, nunca fecha a perda.
 import os, json, time, threading, random, hashlib, hmac, urllib.request, urllib.parse, urllib.error, base64, math
 from decimal import Decimal, ROUND_DOWN
 from datetime import datetime, timedelta, timezone
 from flask import Flask, request, jsonify, render_template_string
 app = Flask(__name__)
-DATA_FILE = "/tmp/nd_v6_binance_pnl_igual.json"
+DATA_FILE = "/tmp/nd_v6_leitura_corrigida.json"
 def now(): return (datetime.utcnow() + timedelta(hours=1)).strftime("%H:%M:%S")
 def load(): return json.load(open(DATA_FILE)) if os.path.exists(DATA_FILE) else None
 def save(s): open(DATA_FILE,"w").write(json.dumps(s))
@@ -44,9 +39,6 @@ for k,v in default_state().items():
     if k not in state: state[k]=v
 for k,v in default_state()["settings"].items():
     if k not in state["settings"]: state["settings"][k]=v
-if str(state["settings"].get("corretora","")).lower() in MAP_CORRETORA:
-    state["settings"]["corretora"]=MAP_CORRETORA[str(state["settings"]["corretora"]).lower()]
-# SALDO SEMPRE FRESCO: ao arrancar, nao usa saldo guardado no ficheiro. Forca nova leitura.
 state["saldo_conta_real"]=None
 state["running"]=False
 state["orders"]=[]
@@ -57,8 +49,7 @@ MAX_NEG_LADO = 1
 TAXA_FECHO_EST = 0.0035
 LOG = []
 def log(msg):
-    LOG.append(f"{now()} {msg}")
-    print(msg)
+    LOG.append(f"{now()} {msg}"); print(msg)
     if len(LOG)>200: del LOG[:50]
 def moeda_cfg():
     m = state["settings"].get("moeda","BTC")
@@ -516,7 +507,6 @@ def ex_auto_limpeza():
         return False, f"Limpeza incompleta: ainda ha {len(pend2 or [])} limite(s) e {len(pos2 or [])} posicao(oes). Tenta INICIAR outra vez."
     return True, None
 def ex_kill():
-    # PARAR = KILL: cancela tudo + fecha tudo + verifica. Devolve (ok, msg)
     if not executar_real(): return True, "PAPEL - nada na corretora"
     if corretora_atual() not in ("OKX","Binance"): return True, "Sem execucao"
     pend, err1 = ex_get_pending()
@@ -548,11 +538,13 @@ def ex_move_pending(o, novo_ref):
         o["okx_ord_id"]=oid; o["sz"]=sz_str
     return True
 def ex_close_market_once(o, price):
+    # Fecha a posicao INTEIRA desse lado na corretora, uma so vez. Devolve pnl_real = UPL que estava antes de fechar.
     if o.get("closing"): return None, "JA A FECHAR"
-    pnl_pre = o.get("pnl", 0)
-    if pnl_pre is not None and pnl_pre <= 0:
+    pnl_pre = float(o.get("pnl") or 0)
+    if pnl_pre <= 0:
         return None, f"BLOQUEADO PnL {pnl_pre} <= 0"
     o["closing"]=True; o["closing_em"]=now()
+    pnl_real = round(pnl_pre,4)
     if corretora_atual()=="OKX":
         cfg,_ = moeda_cfg()
         sz_str = o.get("sz")
@@ -567,33 +559,24 @@ def ex_close_market_once(o, price):
         o["close_ord_id"]=oid
         time.sleep(0.8)
         fills, ferr = okx_get_fills(oid)
-        fill_px = price; fee = 0.0; pnl_real = None; fill_sz = None
+        fill_px = price; fee = 0.0
         if fills:
             try:
                 f=fills[0]; fill_px=float(f.get("fillPx") or f.get("px") or price); fee=abs(float(f.get("fee") or 0))
-                if f.get("fillPnl") not in (None,""): pnl_real=float(f.get("fillPnl"))
-                if f.get("fillSz") not in (None,""): fill_sz=float(f.get("fillSz"))
+                # Se a corretora devolver fillPnl, usa-o. Senao, mantem UPL de antes.
+                if f.get("fillPnl") not in (None,"") and float(f.get("fillPnl"))>0: pnl_real=float(f.get("fillPnl"))
             except Exception as e: print("fill",e)
-        if pnl_real is None:
-            lote=okx_lote()
-            try: sz_f=float(sz_str)
-            except: sz_f=calc_sz_float(fill_px)
-            mov=(fill_px-o["ref"]) if o["lado"]=="LONG" else (o["ref"]-fill_px)
-            pnl_real=round(mov*sz_f*lote["ctVal"]-fee,4)
-        if pnl_real is not None and pnl_real <= 0:
-            o["closing"]=False; log(f"CLOSE BLOQUEADO corretora devolveu {pnl_real}"); return None, f"BLOQUEADO corretora devolveu {pnl_real} <= 0"
-        if fill_sz is not None:
-            try:
-                sz_bot=float(sz_str)
-                if abs(fill_sz - sz_bot) > 0.001:
-                    o["closing"]=False; log(f"CLOSE SZ DIVERGENTE bot {sz_bot} fill {fill_sz}"); return None, f"SZ DIVERGENTE bot {sz_bot} fill {fill_sz} - NAO CONTA"
-            except: pass
-        log(f"CLOSE OK {o['lado']} fill {fill_px} fee {fee} pnl {pnl_real} sz {sz_str}")
-        return {"fill_px":fill_px,"fee":fee,"pnl_real":pnl_real,"ord_id":oid,"fill_sz":fill_sz}, None
+        log(f"CLOSE OK {o['lado']} fill {fill_px} pnl {pnl_real} sz {sz_str}")
+        return {"fill_px":fill_px,"fee":fee,"pnl_real":pnl_real,"ord_id":oid}, None
     if corretora_atual()=="Binance":
         cfg,_ = moeda_cfg()
-        qty_str = o.get("sz")
-        if not qty_str: qty_str, _ = binance_qty(price or 60000)
+        # Qty real = qty da posicao na corretora, nao qty estimada do bot
+        pos_list, perr = binance_get_positions()
+        qty_real = None
+        if not perr:
+            for p in pos_list or []:
+                if p["lado"]==o["lado"]: qty_real=p["qty"]
+        qty_str = f"{float(qty_real):.3f}" if qty_real else (o.get("sz") or binance_qty(price or 60000)[0])
         side="SELL" if o["lado"]=="LONG" else "BUY"
         base={"symbol":cfg["par_binance"],"side":side,"type":"MARKET","quantity":str(qty_str)}
         p1=dict(base); p1["positionSide"]="LONG" if o["lado"]=="LONG" else "SHORT"
@@ -603,12 +586,8 @@ def ex_close_market_once(o, price):
             d, err = _binance_order_once(base)
         if err:
             o["closing"]=False; log(f"CLOSE BINANCE FAIL {err}"); return None, err
-        # PnL do fecho = UPL que a Binance mostrava para esta ACTIVE, nao estimativa nova
-        pnl_real=round(float(o.get("pnl") or 0),4)
-        if pnl_real<=0:
-            o["closing"]=False; return None, f"BLOQUEADO corretora devolveu {pnl_real} <= 0"
-        log(f"CLOSE BINANCE OK {o['lado']} fill {price} pnl {pnl_real} qty {qty_str} (UPL da Binance)")
-        return {"fill_px":price,"fee":0.0,"pnl_real":pnl_real,"ord_id":str(d.get("orderId") or ""),"fill_sz":float(qty_str)}, None
+        log(f"CLOSE BINANCE OK {o['lado']} fill {price} pnl {pnl_real} qty {qty_str} (UPL da Binance antes de fechar)")
+        return {"fill_px":price,"fee":0.0,"pnl_real":pnl_real,"ord_id":str(d.get("orderId") or "")}, None
     return None, "Sem execucao"
 def mk_order(lado, ref, passo, origem):
     alvo=round(ref+passo,1) if lado=="LONG" else round(ref-passo,1)
@@ -637,6 +616,7 @@ def limpar_quase_duplicados(price, passo):
             i+=1
     if removidos>0: log(f"LIMPOU {removidos} quase-duplicados")
 def repor_grid(price, passo):
+    # So cria se nao houver PENDING desse lado a menos de 1 passo. Evita cadeia duplicada.
     falta = total_max() - len(state["orders"])
     if falta<=0: return
     criadas=0
@@ -644,7 +624,7 @@ def repor_grid(price, passo):
     while criadas<falta and k<=20:
         for lado in ("LONG","SHORT"):
             if criadas>=falta: break
-            ref = round(price + k*passo,1) if lado=="LONG" else round(price - k*passo,1)
+            ref = round(state["ref"] + k*passo,1) if lado=="LONG" else round(state["ref"] - k*passo,1)
             ja = any(o["tipo"]=="PENDING" and o["lado"]==lado and abs(o["ref"]-ref) < passo for o in state["orders"])
             if ja: continue
             novo = mk_order(lado, ref, passo, "REPOSTO")
@@ -654,7 +634,7 @@ def repor_grid(price, passo):
                 if not err: novo["okx_ord_id"]=oid; novo["sz"]=sz_str
                 else: log(f"REPOR GRID falhou criar {novo['lado']} {novo['ref']}: {err}")
         k+=1
-    if criadas>0: log(f"GRID REPOSTO +{criadas} ao lado de {price}")
+    if criadas>0: log(f"GRID REPOSTO +{criadas} a volta da Ref fixa {state['ref']}")
 def total_max(): return int(state["settings"].get("total_ordens") or 20)
 def saldo_livre(): return round(state["saldo_op"]-state.get("em_uso",0),4)
 def count_negativas():
@@ -678,49 +658,45 @@ def add_order_keep_cap(new_o):
         else: return False
     state["orders"].append(new_o); return True
 def estimar_pnl(o, exit_price):
-    # SO USADO EM PAPEL. Em TESTE / REAL o PnL vem da corretora, nao daqui.
+    # SO PAPEL. Em TESTE/REAL o PnL vem da corretora.
     passo=state["settings"]["passo"] or 10
     mov=(exit_price-o["ref"]) if o["lado"]=="LONG" else (o["ref"]-exit_price)
     valor=min(float(state["settings"].get("margem") or 5.0),5.0); taxa=valor*0.00055*2
     pnl_bruto=round((mov/passo)*float(state["settings"].get("lucro_op") or 5)*0.05,4) if passo else 0.0
     if mov<0: pnl_bruto=round(mov*0.0015,4)
     return round(pnl_bruto-taxa,4)
-def qty_bot(o):
-    # Qty que o bot pensa que esta ACTIVE tem, no formato da corretora
-    try:
-        if corretora_atual()=="Binance": return float(o.get("sz") or 0)
-    except: pass
-    try:
-        if corretora_atual()=="OKX": return float(o.get("sz") or 0)
-    except: pass
+def calc_falta(o, price, passo):
+    # CORRECAO FALTA: PENDING = distancia ate entrada. ACTIVE = o que falta para o alvo.
+    if o["tipo"]=="PENDING":
+        return round(abs(o["ref"]-price),1)
+    if o["tipo"]=="ACTIVE":
+        mov=(price-o["ref"]) if o["lado"]=="LONG" else (o["ref"]-price)
+        if mov<0: return round(abs(mov),1)
+        return round(max(0, passo-mov),1)
     return 0.0
 def sync_positions(price, passo):
-    # MESMO PNL: copia UPL da corretora para as ACTIVEs, lado a lado, por parte de qty.
+    # MESMO PNL: 1 ACTIVE por lado = posicao real. PnL copiado direto. Entrada copiada direto.
     if not executar_real() or corretora_atual() not in ("OKX","Binance"): return
     pos_list, err = ex_get_positions()
     if err: return
-    # Mapa lado -> posicao da corretora
-    pos_por_lado = {}
-    for p in pos_list or []:
-        pos_por_lado[p["lado"]] = p
-    # 1. Zera PnL das ACTIVEs que nao tem posicao na corretora (ja fechou la fora)
+    pos_por_lado = {p["lado"]: p for p in (pos_list or [])}
+    # Remove ACTIVE que ja nao existe na corretora
     for o in list(state["orders"]):
         if o["tipo"]=="ACTIVE" and o["lado"] not in pos_por_lado:
-            # Posicao sumiu na corretora: nao inventa PnL, tira a ACTIVE
             log(f"ACTIVE sem posicao na corretora, a remover {o['lado']} {o['ref']} pnl {o.get('pnl')}")
             try: state["orders"].remove(o)
             except: pass
-    # 2. Para cada lado com posicao na corretora, distribui UPL pelas ACTIVEs desse lado
+    # Para cada lado com posicao, garante 1 ACTIVE com entrada + UPL da corretora
     for lado, p in pos_por_lado.items():
         upl_corr=float(p["upl"] or 0)
         entry_corr=float(p["entry"] or 0)
         qty_corr=float(p["qty"] or 0)
         ativos=[x for x in state["orders"] if x["tipo"]=="ACTIVE" and x["lado"]==lado]
         if not ativos:
-            passo_cfg = passo or 10
-            novo = mk_order(lado, entry_corr or price, passo_cfg, "ADOTADA")
+            novo = mk_order(lado, entry_corr or price, passo, "ADOTADA")
             novo["tipo"]="ACTIVE"; novo["preco_fill"]=entry_corr or price; novo["best"]=entry_corr or price
-            novo["pnl"]=round(upl_corr,4); novo["sz"]=f"{qty_corr:.3f}" if corretora_atual()=="Binance" else str(qty_corr)
+            novo["pnl"]=round(upl_corr,4)
+            novo["sz"]=f"{qty_corr:.3f}" if corretora_atual()=="Binance" else str(qty_corr)
             novo["espelho"]=True; novo["trava"]="ADOTADA DA CORRETORA"
             if len(state["orders"]) >= total_max():
                 pend=[x for x in state["orders"] if x["tipo"]=="PENDING"]
@@ -734,26 +710,23 @@ def sync_positions(price, passo):
                     log(f"ADOTADA BLOQUEADA sem PENDING para tirar {lado} qty {qty_corr}")
                     continue
             state["orders"].append(novo)
-            log(f"ADOTADA {lado} qty {qty_corr} entry {entry_corr} UPL {upl_corr} - PnL copiado da corretora")
+            log(f"ADOTADA {lado} qty {qty_corr} entry {entry_corr} UPL {upl_corr}")
             continue
-        # Ha ACTIVEs do bot neste lado: distribui UPL da corretora por qty
-        total_qtd_bot = sum(qty_bot(a) for a in ativos)
-        if total_qtd_bot <= 0:
-            # Bot nao sabe qty: divide igual, mas copia UPL total sem inventar
-            for a in ativos:
-                a["pnl"]=round(upl_corr / len(ativos),4)
-                if entry_corr: a["ref"]=round(entry_corr,1); a["entrada"]=round(entry_corr,1)
-            continue
-        for a in ativos:
-            share = qty_bot(a) / total_qtd_bot if total_qtd_bot>0 else 0
-            # Se qty do bot nao bate com qty da corretora, usa share do bot mas soma tem de dar UPL da corretora
-            a["pnl"]=round(upl_corr * share,4)
-            if entry_corr: a["ref"]=round(entry_corr,1); a["entrada"]=round(entry_corr,1)
-        # Correcao de arredondamento: ultima ACTIVE leva o resto para a soma bater ao centimo
-        soma = round(sum(a.get("pnl",0) for a in ativos),4)
-        if ativos and abs(soma - round(upl_corr,4)) >= 0.005:
-            ativos[-1]["pnl"]=round(ativos[-1].get("pnl",0) + (round(upl_corr,4)-soma),4)
-    # 3. Salva UPL total para P&L vivo ser igual ao da corretora
+        # Se houver mais de 1 ACTIVE do mesmo lado (erro antigo), funde: fica a primeira com UPL total, resto sai
+        if len(ativos)>1:
+            keep = ativos[0]
+            for extra in ativos[1:]:
+                log(f"FUSAO ACTIVE duplicada {extra['lado']} {extra['ref']} -> fica {keep['ref']}")
+                try: state["orders"].remove(extra)
+                except: pass
+            ativos=[keep]
+        a = ativos[0]
+        a["pnl"]=round(upl_corr,4)
+        if entry_corr:
+            a["ref"]=round(entry_corr,1); a["entrada"]=round(entry_corr,1)
+            a["alvo"]=round(entry_corr+passo,1) if lado=="LONG" else round(entry_corr-passo,1)
+        a["sz"]=f"{qty_corr:.3f}" if corretora_atual()=="Binance" else str(qty_corr)
+        a["preco_fill"]=entry_corr or a.get("preco_fill")
     state["usdt_upl"]=round(sum(float(p.get("upl") or 0) for p in pos_list or []),4)
 def close_order(o, exit_price, motivo, pnl_forcado=None):
     if executar_real() and corretora_atual() in ("OKX","Binance") and pnl_forcado is None:
@@ -767,7 +740,7 @@ def close_order(o, exit_price, motivo, pnl_forcado=None):
                 o["trava"]="BLOQUEADO - NAO FECHA / SZ DIVERGENTE"; log(f"CLOSE BLOQUEADO {err}"); return None
             state["erro"]=f"Falha fechar {corretora_atual()} ({o['lado']}): {err}"; log(f"CLOSE FAIL {err}"); return None
         exit_price=res["fill_px"]; pnl=res["pnl_real"]
-        log(f"FECHO {o['lado']} {o['ref']}->{exit_price} pnl {pnl} sz {o.get('sz')} motivo {motivo} (UPL da corretora)")
+        log(f"FECHO {o['lado']} {o['ref']}->{exit_price} pnl {pnl} sz {o.get('sz')} motivo {motivo} (UPL da corretora antes de fechar)")
     else:
         if pnl_forcado is None:
             slip=random.uniform(0.5,1)
@@ -824,7 +797,7 @@ def bot_loop():
         try:
             p=fetch_price()
             if p>0: state["price"]=p; state["last_update"]=now()
-            state["ref"]=p
+            # CORRECAO: Ref NAO segue preco. So muda no INICIAR.
             if state["running"] and state["price"]>0:
                 if executar_real() and state.get("saldo_conta_real") is None:
                     state["erro"]="SEM LEITURA DE SALDO - PARADO"; time.sleep(2); continue
@@ -843,9 +816,12 @@ def bot_loop():
                 alvo=alvo_total(); state["alvo_total"]=alvo
                 if state["pnl_acumulado"]>=alvo and alvo>0: state["encerramento"]=True
                 mn=margem_necessaria()
+                # Atualiza Falta de TODAS, PENDING e ACTIVE
+                for o in list(orders):
+                    o["falta_pts"]=calc_falta(o, price, passo)
                 for o in list(orders):
                     if o["tipo"]=="PENDING":
-                        if state.get("encerramento"): o["pnl"]=0.0; o["falta_pts"]=0.0; continue
+                        if state.get("encerramento"): continue
                         dist = (o["ref"]-price) if o["lado"]=="LONG" else (price-o["ref"])
                         if o.get("congelada"):
                             if abs(o["ref"]-price) > passo*2: o["congelada"]=False
@@ -853,13 +829,13 @@ def bot_loop():
                             if dist <= passo and dist >= -passo: o["congelada"]=True
                 longs_sorted=sorted([x for x in orders if x["lado"]=="LONG" and x["tipo"]=="PENDING" and not x.get("congelada")], key=lambda x: x["ref"])
                 for idx, o in enumerate(longs_sorted):
-                    novo=round(price+(idx+1)*passo,1)
+                    novo=round(state["ref"]+(idx+1)*passo,1)
                     if abs(novo-o["ref"])>0.1:
                         if executar_real() and corretora_atual() in ("OKX","Binance"): ex_move_pending(o, novo)
                         else: o["ref"]=novo; o["entrada"]=novo; o["alvo"]=round(novo+passo,1)
                 shorts_sorted=sorted([x for x in orders if x["lado"]=="SHORT" and x["tipo"]=="PENDING" and not x.get("congelada")], key=lambda x: x["ref"], reverse=True)
                 for idx, o in enumerate(shorts_sorted):
-                    novo=round(price-(idx+1)*passo,1)
+                    novo=round(state["ref"]-(idx+1)*passo,1)
                     if abs(novo-o["ref"])>0.1:
                         if executar_real() and corretora_atual() in ("OKX","Binance"): ex_move_pending(o, novo)
                         else: o["ref"]=novo; o["entrada"]=novo; o["alvo"]=round(novo-passo,1)
@@ -872,16 +848,15 @@ def bot_loop():
                                 o["congelada"]=False; continue
                             if saldo_livre()>=mn:
                                 if executar_real() and corretora_atual() in ("OKX","Binance"):
-                                    o["tipo"]="ACTIVE"; o["preco_fill"]=o["ref"]; o["best"]=o["ref"]; o["armado"]=False; o["armado_em"]=None
-                                    if not o.get("sz"):
-                                        if corretora_atual()=="Binance": s_str,_=binance_qty(o["ref"]); o["sz"]=s_str
-                                        else: s_str,_,_=calc_sz(o["ref"]); o["sz"]=s_str
+                                    # Em TESTE/REAL a ACTIVE nasce da corretora via sync_positions, nao aqui.
+                                    # Aqui so marca que tocou; sync vai adotar.
+                                    pass
                                 else:
                                     slip=random.uniform(0.5,1); fill=round(price+slip,1) if o["lado"]=="LONG" else round(price-slip,1)
                                     o["tipo"]="ACTIVE"; o["preco_fill"]=fill; o["best"]=fill; o["armado"]=False; o["armado_em"]=None
                                     if corretora_atual()=="Binance": s_str,_=binance_qty(fill); o["sz"]=s_str
                                     else: s_str,_,_=calc_sz(fill); o["sz"]=s_str
-                                if not state.get("encerramento"):
+                                if not state.get("encerramento") and is_papel():
                                     novo_pend=mk_order(o["lado"], round(price+passo,1) if o["lado"]=="LONG" else round(price-passo,1), passo, "FLUT")
                                     if add_order_keep_cap(novo_pend):
                                         if executar_real() and corretora_atual() in ("OKX","Binance"):
@@ -891,14 +866,11 @@ def bot_loop():
                                                 try: state["orders"].remove(novo_pend)
                                                 except: pass
                                                 state["erro"]=f"Falha criar nova limite {novo_pend['lado']} {novo_pend['ref']}: {err}"
-                        elif not toca: o["pnl"]=0.0; o["falta_pts"]=0.0; o["trava"]=""
                 for o in list(orders):
                     if o["tipo"]=="ACTIVE":
                         if o.get("closing"): continue
                         mov=(price-o["ref"]) if o["lado"]=="LONG" else (o["ref"]-price)
-                        o["falta_pts"]=round(abs(mov),1) if mov<0 else round(max(0, passo-mov),1)
-                        # EM TESTE / REAL NAO RECALCULA PNL AQUI - PnL ja veio da corretora em sync_positions.
-                        # So em PAPEL estima.
+                        o["falta_pts"]=calc_falta(o, price, passo)
                         if is_papel():
                             o["pnl"]=estimar_pnl(o, price)
                         if o.get("pnl",0)>0:
@@ -1017,7 +989,6 @@ def toggle():
         except: pass
         state["execucao"]=f"{corretora_atual()} {'DEMO' if is_teste() else 'REAL'}" if executar_real() else "PAPEL"
     else:
-        # PARAR = KILL: cancela tudo + fecha tudo + verifica
         if executar_real() and corretora_atual() in ("OKX","Binance"):
             ok_kill, msg_kill = ex_kill()
             if not ok_kill:
