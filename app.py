@@ -1,20 +1,22 @@
-# ND-SCALPING V6 - BINANCE FONTE UNICA + PNL ADOTADO VIVO + GRID REPOE - MANDA
+# ND-SCALPING V6 - BINANCE ADOTADA FURA TETO + SEM QUASE-DUPLICADOS - MANDA
 # VISUAL IGUAL A FOTO. Cartoes SHORT vermelho / LONG verde ficam. Dentro: Lado - Tipo / Ref -> Alvo - PnL / Falta pontos. Em cima: Preco, Conta, Operacao, P&L vivo, botao PARAR ROBO, barra Ref amarela.
 # Lote, ordId, Fill, Fee, chaves ficam SO no codigo/logs.
-# CORRECAO 1 - UMA SO FONTE DE PRECO: Antes o bot lia o preco da Binance REAL (api.binance.com) mas a posicao estava na Binance DEMO (testnet). Sao dois precos diferentes, por isso o PnL nunca batia. Agora quando a corretora e Binance e a conta e TESTE, o preco vem do Mark Price da TESTNET. Quando e REAL, vem do Mark Price da REAL. Assim preco do bot, PnL do bot e GRID usam o mesmo preco que a posicao da Binance.
-# CORRECAO 2 - PNL ADOTADO VIVO: Antes quando o bot adotava a posicao agregada, guardava o PnL daquele segundo e nunca mais atualizava, ficava congelado em -0.04 mesmo com preco 50 pontos a favor. Agora a cada segundo o PnL da ordem ADOTADA = UPL da Binance daquele lado. Se a Binance diz +0.36, o bot mostra +0.36.
-# CORRECAO 3 - GRID REPOE EM FALTA: Antes se um PENDING falhava a mover, o GRID ficava a 2/10 e nunca mais nasciam PENDINGs novos ao lado do preco. Agora se o total cair abaixo do total programado, o bot recria os PENDINGs em falta ao lado do preco atual. PENDING congelado volta a flutuar se preco fugir > 2 passos.
+# CORRECAO 1 - ADOTADA FURA TETO: Antes se GRID estava 20/20, o bot nao adotava a posicao agregada da Binance e dizia "bloqueado por teto". Por isso LONG 0.07 com +2.34 nao aparecia no bot e P&L vivo ficava -0.08 em vez de -0.61. Agora quando ha posicao na Binance sem ACTIVE, o bot tira o PENDING mais longe do preco e poe a ADOTADA no lugar dele. Adotada nunca fica sem lugar.
+# CORRECAO 2 - SEM QUASE-DUPLICADOS: Antes o repor GRID criava LONG 59630.2 e LONG 59630.1 quase iguais. Agora PENDING novo so nasce se nao houver outro PENDING do mesmo lado a menos de 1 passo de distancia. E a cada ciclo o bot limpa quase-duplicados: se dois PENDINGs do mesmo lado estao a menos de metade do passo, tira o mais longe do preco.
+# CORRECAO 3 - FONTE UNICA: Em TESTE preco vem do Mark Price da testnet, em REAL do Mark Price da real. Preco do bot, PnL e GRID usam o mesmo preco que a posicao da Binance.
+# CORRECAO 4 - PNL ADOTADO VIVO: A cada segundo PnL da ADOTADA = UPL da Binance daquele lado. Se Binance diz +2.34, bot mostra +2.34.
+# CORRECAO 5 - GRID REPOE: Se total cair abaixo do programado, recria PENDINGs em falta ao lado do preco. PENDING congelado volta a flutuar se preco fugir > 2 passos.
 # CORRECAO 400 BINANCE: Ao INICIAR tenta ligar Hedge. Se recusar por positionSide, tenta outra vez SEM positionSide.
 # CONGELAR: PENDING congela quando preco chega a 1 PASSO inteiro dela, fica fixa, nao foge. So volta a flutuar se preco fugir > 2 passos.
 # LIMPA SOZINHO: Ao INICIAR em TESTE, cancela TODAS as limites e fecha TODAS as posicoes de BTC na corretora actual, sozinho, e so depois coloca GRID limpo. Em REAL so limpa depois do confirm do botao. Ao PARAR, cancela tudo dele.
-# CORRECAO 1 - FANTASMA: Cancela antiga PRIMEIRO. Se falhar, NAO cria nova e NAO apaga a ordem da lista.
-# CORRECAO 3 - LUCRO PEQUENO: Trava SO depois de armar a 40% do passo. Antes, NAO fecha. Depois, SO fecha se recuo >= 20% do passo E PnL depois da taxa > 0.
+# CORRECAO FANTASMA: Cancela antiga PRIMEIRO. Se falhar, NAO cria nova e NAO apaga a ordem da lista.
+# TRAVA: SO depois de armar a 40% do passo. Antes, NAO fecha. Depois, SO fecha se recuo >= 20% do passo E PnL depois da taxa > 0.
 import os, json, time, threading, random, hashlib, hmac, urllib.request, urllib.parse, urllib.error, base64, math
 from decimal import Decimal, ROUND_DOWN
 from datetime import datetime, timedelta, timezone
 from flask import Flask, request, jsonify, render_template_string
 app = Flask(__name__)
-DATA_FILE = "/tmp/nd_v6_binance_fonte.json"
+DATA_FILE = "/tmp/nd_v6_binance_adotada.json"
 def now(): return (datetime.utcnow() + timedelta(hours=1)).strftime("%H:%M:%S")
 def load(): return json.load(open(DATA_FILE)) if os.path.exists(DATA_FILE) else None
 def save(s): open(DATA_FILE,"w").write(json.dumps(s))
@@ -69,7 +71,6 @@ def bybit_price(cfg):
         return (p, "Bybit") if p>0 else (None,"Cache")
     except: return None,"Cache"
 def binance_price(cfg):
-    # FONTE UNICA: mesmo base que as ordens (testnet se TESTE, fapi se REAL) + Mark Price
     try:
         base = "https://testnet.binancefuture.com" if is_teste() else "https://fapi.binance.com"
         d = _get(f"{base}/fapi/v1/premiumIndex?symbol={cfg['par_binance']}")
@@ -594,20 +595,38 @@ def build_grid(price, passo):
         orders.append(mk_order("LONG",price+(i+1)*passo,passo,"GRID"))
         orders.append(mk_order("SHORT",price-(i+1)*passo,passo,"GRID"))
     return orders
+def limpar_quase_duplicados(price, passo):
+    # Se dois PENDINGs do mesmo lado estao a menos de metade do passo, tira o mais longe do preco
+    removidos=0
+    for lado in ("LONG","SHORT"):
+        pend = sorted([x for x in state["orders"] if x["tipo"]=="PENDING" and x["lado"]==lado], key=lambda x: x["ref"])
+        i=0
+        while i < len(pend)-1:
+            a=pend[i]; b=pend[i+1]
+            if abs(b["ref"]-a["ref"]) < (passo*0.5):
+                longe = a if abs(a["ref"]-price) > abs(b["ref"]-price) else b
+                if executar_real() and corretora_atual() in ("OKX","Binance") and longe.get("okx_ord_id"):
+                    ex_cancel_order(longe.get("okx_ord_id"))
+                try: state["orders"].remove(longe)
+                except: pass
+                pend.remove(longe); removidos+=1
+                continue
+            i+=1
+    if removidos>0: log(f"LIMPOU {removidos} quase-duplicados")
 def repor_grid(price, passo):
-    # GRID REPOE: se faltam ordens, cria PENDINGs novos ao lado do preco atual, sem apagar os que existem
     falta = total_max() - len(state["orders"])
     if falta<=0: return
-    existentes = {(o["lado"], round(o["ref"],1)) for o in state["orders"]}
     criadas=0
     k=1
     while criadas<falta and k<=20:
         for lado in ("LONG","SHORT"):
             if criadas>=falta: break
             ref = round(price + k*passo,1) if lado=="LONG" else round(price - k*passo,1)
-            if (lado, ref) in existentes: continue
+            # SEM QUASE-DUPLICADOS: nao cria se ja ha PENDING do mesmo lado a menos de 1 passo
+            ja = any(o["tipo"]=="PENDING" and o["lado"]==lado and abs(o["ref"]-ref) < passo for o in state["orders"])
+            if ja: continue
             novo = mk_order(lado, ref, passo, "REPOSTO")
-            state["orders"].append(novo); existentes.add((lado,ref)); criadas+=1
+            state["orders"].append(novo); criadas+=1
             if executar_real() and corretora_atual() in ("OKX","Binance") and not state.get("encerramento"):
                 oid, err, sz_str = ex_place_limit(novo["lado"], novo["ref"])
                 if not err: novo["okx_ord_id"]=oid; novo["sz"]=sz_str
@@ -730,19 +749,25 @@ def sync_positions(price, passo):
             novo["tipo"]="ACTIVE"; novo["preco_fill"]=float(p["entry"] or price); novo["best"]=float(p["entry"] or price)
             novo["pnl"]=round(upl_corr,4); novo["sz"]=f"{float(p['qty']):.3f}" if corretora_atual()=="Binance" else None
             novo["espelho"]=True; novo["trava"]="ADOTADA DA CORRETORA"
-            if len(state["orders"]) < total_max():
-                state["orders"].append(novo)
-                log(f"ADOTADA {p['lado']} qty {p['qty']} entry {p['entry']} UPL {upl_corr} - nao parou")
-            else:
-                log(f"ADOTADA BLOQUEADA por teto {p['lado']} qty {p['qty']}")
+            # ADOTADA FURA TETO: se GRID cheio, tira PENDING mais longe e poe ADOTADA no lugar
+            if len(state["orders"]) >= total_max():
+                pend=[x for x in state["orders"] if x["tipo"]=="PENDING"]
+                if pend:
+                    far=max(pend, key=lambda x: abs(x["ref"]-price))
+                    if executar_real() and corretora_atual() in ("OKX","Binance") and far.get("okx_ord_id"): ex_cancel_order(far.get("okx_ord_id"))
+                    try: state["orders"].remove(far)
+                    except: pass
+                    log(f"ADOTADA furou teto, tirou PENDING longe {far['lado']} {far['ref']}")
+                else:
+                    log(f"ADOTADA BLOQUEADA sem PENDING para tirar {p['lado']} qty {p['qty']}")
+                    continue
+            state["orders"].append(novo)
+            log(f"ADOTADA {p['lado']} qty {p['qty']} entry {p['entry']} UPL {upl_corr} - nao parou")
             continue
-        # Tem ACTIVE: PNL ADOTADO VIVO - atualiza sempre com UPL da corretora
         adotadas = [a for a in ativos if a.get("origem")=="ADOTADA"]
         if adotadas:
-            # Se ha 1 adotada, ela fica com o UPL todo. Se ha mais, divide proporcionalmente pelo Sz.
             if len(adotadas)==1:
                 adotadas[0]["pnl"]=round(upl_corr,4)
-                # Atualiza entrada para a entrada media da corretora, para a trava calcular certo
                 if p.get("entry"): adotadas[0]["ref"]=round(float(p["entry"]),1); adotadas[0]["entrada"]=round(float(p["entry"]),1)
             else:
                 total_sz = sum(float(a.get("sz") or 0.001) for a in adotadas) or 1
@@ -751,7 +776,6 @@ def sync_positions(price, passo):
                     a["pnl"]=round(upl_corr*share,4)
                     if p.get("entry"): a["ref"]=round(float(p["entry"]),1); a["entrada"]=round(float(p["entry"]),1)
         else:
-            # Sem adotada: compara soma estimada com UPL, so para se diferenca > 5.00
             soma_bot = sum(estimar_pnl(a, price) for a in ativos)
             if abs(soma_bot - upl_corr) > DIVERG_MAX:
                 state["bloqueado_divergente"]=True; state["running"]=False
@@ -773,13 +797,13 @@ def bot_loop():
                 price=state["price"]; passo=state["settings"]["passo"] or 10; orders=state["orders"]
                 sync_positions(price, passo)
                 if state.get("bloqueado_divergente"): continue
+                limpar_quase_duplicados(price, passo)
                 seen=set(); uniq=[]
-                for o in orders:
+                for o in state["orders"]:
                     k=(o["lado"],o["ref"],o["tipo"])
                     if k in seen: continue
                     seen.add(k); uniq.append(o)
                 state["orders"]=uniq[:total_max()]; orders=state["orders"]
-                # GRID REPOE EM FALTA antes de mover
                 if not state.get("encerramento") and len(state["orders"])<total_max():
                     repor_grid(price, passo)
                     orders=state["orders"]
@@ -840,7 +864,6 @@ def bot_loop():
                         if o.get("closing"): continue
                         mov=(price-o["ref"]) if o["lado"]=="LONG" else (o["ref"]-price)
                         o["falta_pts"]=round(abs(mov),1) if mov<0 else round(max(0, passo-mov),1)
-                        # ADOTADA ja vem com PnL vivo do sync. As outras estimam.
                         if o.get("origem") != "ADOTADA":
                             o["pnl"]=estimar_pnl(o, price)
                         if o.get("pnl",0)>0:
@@ -856,7 +879,6 @@ def bot_loop():
                                 recuo=abs(price-o["best"]); limite=0.20*passo
                                 if recuo>=limite:
                                     pnl_est=estimar_pnl(o, price)
-                                    # Para ADOTADA, usa o PnL vivo da corretora, nao a estimativa
                                     if o.get("origem")=="ADOTADA": pnl_est=o.get("pnl",0)
                                     if pnl_est<=0: continue
                                     res=close_order(o,price,"Trava")
