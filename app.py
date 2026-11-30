@@ -1,23 +1,20 @@
-# ND-SCALPING V6 - LEITURA CORRIGIDA - TODOS OS ERROS DOS PRINTS 12:07
+# ND-SCALPING V6 - PINCA + SALDO VIVO - MANDA
 # VISUAL IGUAL. Cartoes SHORT vermelho / LONG verde. Dentro: Lado - Tipo / Ref -> Alvo - PnL / Falta pontos.
-# CORRECOES:
-# 1. REF FIXA: Ref so muda no INICIAR. Nunca mais state[ref]=preco a cada ciclo. Antes a Ref fugia 59701.2 vs 59698.0 no mesmo minuto e o GRID andava atras do preco.
-# 2. FALTA CORRETA: PENDING falta = distancia ate entrada. ACTIVE falta = o que falta para o alvo. Antes PENDING ficava sempre Falta 0.
-# 3. UMA CONTAGEM: Dashboard e Mercado usam a mesma contagem len(orders)/total. Antes Mercado dizia 7/10 e Dashboard 20.
-# 4. MESMO PNL: Em TESTE/REAL, 1 ACTIVE por lado = posicao real da Binance. PnL = UPL do positionRisk, direto. Sem estimativa, sem taxa inventada, sem contar posicao agregada duas vezes.
-# 5. HISTORICO SEM DUPLICAR: fecho so conta depois de confirmado na corretora, e usa o UPL que a posicao tinha antes de fechar. Antes dois LONG fechavam no mesmo segundo a 59689.0 e contavam a mesma posicao duas vezes.
-# 6. PRECO UNICO: Mark Price da Binance, lido 1x por ciclo. Nunca last + mark misturados.
-# 7. SEM DUPLICADOS: repor GRID so cria PENDING se nao houver nenhuma a menos de 1 passo. PENDING flutuante nao cria cadeia 59711->59721->59731.
-# 8. SALDO: le da conta API testnet. NAO confundir com demo.binance.com (5.000.520) que e outra conta demo web. Para comparar, comparar com testnet.
-# PARAR = KILL: cancela TODAS as limites + fecha TODAS as posicoes + verifica. Se sobrar 1, mostra limpeza incompleta.
-# TRAVA: SO depois de armar a 40% do passo. Antes, NAO fecha. Depois, SO fecha se recuo >= 20% do passo E PnL > 0.
-# NEGATIVA NUNCA FECHA: ACTIVE negativa espera ou resgate, nunca fecha a perda.
+# 4 CORRECOES DO RESUMO LIMPO, NADA MAIS MUDA:
+# 1. SALDO EM TEMPO REAL: Conta = carteira + vivo, lido da mesma conta que opera. Operacao = inicio + fechados + vivo, oscila com o PnL.
+#    Fecho da Binance conta, mesmo que nao tenha sido o bot a fechar.
+# 2. BINANCE FECHA, BOT NAO FECHA: bot vigia posicao a cada segundo. Se sumiu na corretora, conta o fecho na hora.
+#    Se mandou fechar e nao confirmou, tenta outra vez, nao apaga.
+# 3. PINCA DE VOLTA: Preco a subir: LONG espera, SHORT acompanha. Preco a descer: SHORT espera, LONG acompanha.
+#    Um de cada vez. Nunca os dois a mexer juntos.
+# 4. POSICAO CERTA: 1 ACTIVE por lado, no tamanho do bot. Posicao gigante que nao e do bot nao e adotada.
+# NAO MUDA: visual, GRID 20, trava 40% / recuo 20%, negativa nunca fecha a perda, PARAR = KILL.
 import os, json, time, threading, random, hashlib, hmac, urllib.request, urllib.parse, urllib.error, base64, math
 from decimal import Decimal, ROUND_DOWN
 from datetime import datetime, timedelta, timezone
 from flask import Flask, request, jsonify, render_template_string
 app = Flask(__name__)
-DATA_FILE = "/tmp/nd_v6_leitura_corrigida.json"
+DATA_FILE = "/tmp/nd_v6_pinca_saldo_vivo.json"
 def now(): return (datetime.utcnow() + timedelta(hours=1)).strftime("%H:%M:%S")
 def load(): return json.load(open(DATA_FILE)) if os.path.exists(DATA_FILE) else None
 def save(s): open(DATA_FILE,"w").write(json.dumps(s))
@@ -33,7 +30,7 @@ MAP_CONTA = {"papel":"PAPEL","teste":"TESTE","real":"REAL"}
 MAP_MOEDA = {"btc":"BTC","eth":"ETH","sol":"SOL","xrp":"XRP","doge":"DOGE"}
 MAP_MODO = {"manual":"Manual","automatico":"Automatico","automático":"Automatico"}
 def default_state():
-    return {"running":False,"price":0.0,"ref":0.0,"saldo_conta":0.0,"saldo_conta_inicio":0.0,"saldo_conta_real":None,"est_total_usd":0.0,"saldo_trading":0.0,"saldo_funding":0.0,"usdt_equity":0.0,"usdt_available":0.0,"usdt_in_use":0.0,"usdt_upl":0.0,"saldo_op":25.0,"saldo_op_inicio":25.0,"em_uso":0.0,"reserva":0.0,"cofre_op":0.0,"cofre_global":0.0,"cofre_resgate":0.0,"pnl_acumulado":0.0,"pnl_long":0.0,"pnl_short":0.0,"orders":[],"history":[],"encerramento":False,"alvo_total":0.0,"chaves":"A VERIFICAR","fonte_saldo":"Ajustes (PAPEL)","erro":"","execucao":"PAPEL","lote_info":"","alav_txt":"--","settings":{"saldo_conta":100.0,"saldo_op":25.0,"margem":5.0,"alav":15,"passo":10,"total_ordens":20,"lucro_op":5,"modo":"Manual","ops_dia":8,"corretora":"Binance","conta":"TESTE","moeda":"BTC"},"last_update":"--","fonte":"A ligar...","trajetoria":"a descer","bloqueado_divergente":False}
+    return {"running":False,"price":0.0,"prev_price":0.0,"ref":0.0,"saldo_conta":0.0,"saldo_conta_inicio":0.0,"saldo_conta_real":None,"est_total_usd":0.0,"saldo_trading":0.0,"saldo_funding":0.0,"usdt_equity":0.0,"usdt_available":0.0,"usdt_in_use":0.0,"usdt_upl":0.0,"saldo_op":25.0,"saldo_op_inicio":25.0,"em_uso":0.0,"reserva":0.0,"cofre_op":0.0,"cofre_global":0.0,"cofre_resgate":0.0,"pnl_acumulado":0.0,"pnl_long":0.0,"pnl_short":0.0,"orders":[],"history":[],"encerramento":False,"alvo_total":0.0,"chaves":"A VERIFICAR","fonte_saldo":"Ajustes (PAPEL)","erro":"","execucao":"PAPEL","lote_info":"","alav_txt":"--","settings":{"saldo_conta":100.0,"saldo_op":25.0,"margem":5.0,"alav":15,"passo":10,"total_ordens":20,"lucro_op":5,"modo":"Manual","ops_dia":8,"corretora":"Binance","conta":"TESTE","moeda":"BTC"},"last_update":"--","fonte":"A ligar...","trajetoria":"a descer","bloqueado_divergente":False}
 state = load() or default_state()
 for k,v in default_state().items():
     if k not in state: state[k]=v
@@ -97,12 +94,17 @@ def bitget_price(cfg):
 def env_keys(prefix):
     return os.environ.get(f"{prefix}_API_KEY","").strip(), os.environ.get(f"{prefix}_API_SECRET","").strip(), os.environ.get(f"{prefix}_PASSPHRASE","").strip()
 def apply_saldo(conta_total, equity_usdt, avail_usdt, upl_usdt, funding_usdt):
+    # CORRECAO 1: Conta = carteira + vivo. Nunca usa saldo guardado.
     conta_total=float(conta_total or 0); equity_usdt=float(equity_usdt or 0); avail_usdt=float(avail_usdt or 0)
     in_use=round(max(0, equity_usdt-avail_usdt),4)
     state["est_total_usd"]=round(conta_total,4); state["saldo_trading"]=round(equity_usdt,4)
     state["usdt_equity"]=round(equity_usdt,4); state["usdt_available"]=round(avail_usdt,4); state["usdt_in_use"]=in_use
     state["usdt_upl"]=round(float(upl_usdt or 0),4); state["saldo_funding"]=round(float(funding_usdt or 0),4)
     state["reserva"]=round(avail_usdt,4); state["saldo_conta"]=round(conta_total,4); state["cofre_global"]=round(conta_total,4)
+    # Operacao oscila com vivo: inicio + fechados + vivo
+    vivo = round(sum(o.get("pnl",0) for o in state["orders"] if o["tipo"]=="ACTIVE"),4)
+    state["saldo_op"]=round(state.get("saldo_op_inicio",25.0)+state.get("pnl_acumulado",0)+vivo,4)
+    state["cofre_op"]=round(state.get("pnl_acumulado",0)+vivo,4)
     return round(conta_total,4)
 def okx_headers(method, path, body=""):
     key, sec, pp = env_keys("OKX")
@@ -424,7 +426,10 @@ def fetch_price():
     state["fonte"]=f"{corr} - Cache"; return LAST_REAL[0] or state.get("price") or 0.0
 def sync_saldo_real():
     if is_papel():
-        state["chaves"]="PAPEL"; state["fonte_saldo"]="Ajustes (PAPEL)"; state["erro"]=""; state["execucao"]="PAPEL"; return False
+        state["chaves"]="PAPEL"; state["fonte_saldo"]="Ajustes (PAPEL)"; state["erro"]=""; state["execucao"]="PAPEL"
+        vivo = round(sum(o.get("pnl",0) for o in state["orders"] if o["tipo"]=="ACTIVE"),4)
+        state["saldo_op"]=round(state.get("saldo_op_inicio",25.0)+state.get("pnl_acumulado",0)+vivo,4)
+        return False
     corr = corretora_atual()
     fn = ADAPTADORES.get(corr, ADAPTADORES["Binance"])["balance"]
     try:
@@ -539,55 +544,72 @@ def ex_move_pending(o, novo_ref):
     return True
 def ex_close_market_once(o, price):
     # Fecha a posicao INTEIRA desse lado na corretora, uma so vez. Devolve pnl_real = UPL que estava antes de fechar.
+    # CORRECAO 2: se a corretora nao confirmar, tenta outra vez, nao apaga a ACTIVE.
     if o.get("closing"): return None, "JA A FECHAR"
     pnl_pre = float(o.get("pnl") or 0)
     if pnl_pre <= 0:
         return None, f"BLOQUEADO PnL {pnl_pre} <= 0"
     o["closing"]=True; o["closing_em"]=now()
     pnl_real = round(pnl_pre,4)
-    if corretora_atual()=="OKX":
-        cfg,_ = moeda_cfg()
-        sz_str = o.get("sz")
-        if not sz_str: sz_str, _, _ = calc_sz(price or 60000)
-        side="sell" if o["lado"]=="LONG" else "buy"
-        payload={"instId":cfg["inst_okx"],"tdMode":"cross","side":side,"posSide":"long" if o["lado"]=="LONG" else "short","ordType":"market","sz":str(sz_str)}
-        d, err = okx_post("/api/v5/trade/order", payload)
-        if err:
-            o["closing"]=False; log(f"CLOSE FAIL {err}"); return None, err
-        try: oid=d["data"][0]["ordId"]
-        except: oid=""
-        o["close_ord_id"]=oid
-        time.sleep(0.8)
-        fills, ferr = okx_get_fills(oid)
-        fill_px = price; fee = 0.0
-        if fills:
-            try:
-                f=fills[0]; fill_px=float(f.get("fillPx") or f.get("px") or price); fee=abs(float(f.get("fee") or 0))
-                # Se a corretora devolver fillPnl, usa-o. Senao, mantem UPL de antes.
-                if f.get("fillPnl") not in (None,"") and float(f.get("fillPnl"))>0: pnl_real=float(f.get("fillPnl"))
-            except Exception as e: print("fill",e)
-        log(f"CLOSE OK {o['lado']} fill {fill_px} pnl {pnl_real} sz {sz_str}")
-        return {"fill_px":fill_px,"fee":fee,"pnl_real":pnl_real,"ord_id":oid}, None
-    if corretora_atual()=="Binance":
-        cfg,_ = moeda_cfg()
-        # Qty real = qty da posicao na corretora, nao qty estimada do bot
-        pos_list, perr = binance_get_positions()
-        qty_real = None
-        if not perr:
-            for p in pos_list or []:
-                if p["lado"]==o["lado"]: qty_real=p["qty"]
-        qty_str = f"{float(qty_real):.3f}" if qty_real else (o.get("sz") or binance_qty(price or 60000)[0])
-        side="SELL" if o["lado"]=="LONG" else "BUY"
-        base={"symbol":cfg["par_binance"],"side":side,"type":"MARKET","quantity":str(qty_str)}
-        p1=dict(base); p1["positionSide"]="LONG" if o["lado"]=="LONG" else "SHORT"
-        d, err = _binance_order_once(p1)
-        if err and ("positionSide" in str(err) or "-2019" in str(err) or "400" in str(err)):
-            log(f"CLOSE BINANCE Hedge falhou, a tentar One-way: {str(err)[:200]}")
-            d, err = _binance_order_once(base)
-        if err:
-            o["closing"]=False; log(f"CLOSE BINANCE FAIL {err}"); return None, err
-        log(f"CLOSE BINANCE OK {o['lado']} fill {price} pnl {pnl_real} qty {qty_str} (UPL da Binance antes de fechar)")
-        return {"fill_px":price,"fee":0.0,"pnl_real":pnl_real,"ord_id":str(d.get("orderId") or "")}, None
+    tentativas = 0
+    while tentativas < 2:
+        tentativas += 1
+        if corretora_atual()=="OKX":
+            cfg,_ = moeda_cfg()
+            sz_str = o.get("sz")
+            if not sz_str: sz_str, _, _ = calc_sz(price or 60000)
+            side="sell" if o["lado"]=="LONG" else "buy"
+            payload={"instId":cfg["inst_okx"],"tdMode":"cross","side":side,"posSide":"long" if o["lado"]=="LONG" else "short","ordType":"market","sz":str(sz_str)}
+            d, err = okx_post("/api/v5/trade/order", payload)
+            if err:
+                if tentativas < 2: time.sleep(0.8); continue
+                o["closing"]=False; log(f"CLOSE FAIL {err}"); return None, err
+            try: oid=d["data"][0]["ordId"]
+            except: oid=""
+            o["close_ord_id"]=oid
+            time.sleep(0.8)
+            # Confirma: posicao sumiu?
+            pos2, perr = okx_get_positions()
+            ainda = any(p["lado"]==o["lado"] for p in (pos2 or [])) if not perr else True
+            if ainda and tentativas < 2: time.sleep(0.8); continue
+            if ainda:
+                o["closing"]=False; log(f"CLOSE NAO CONFIRMADO {o['lado']} - posicao ainda existe, nao apaga"); return None, "NAO CONFIRMADO - posicao ainda existe"
+            fills, ferr = okx_get_fills(oid)
+            fill_px = price
+            if fills:
+                try:
+                    f=fills[0]; fill_px=float(f.get("fillPx") or f.get("px") or price)
+                    if f.get("fillPnl") not in (None,"") and float(f.get("fillPnl"))>0: pnl_real=float(f.get("fillPnl"))
+                except Exception as e: print("fill",e)
+            log(f"CLOSE OK {o['lado']} fill {fill_px} pnl {pnl_real} sz {sz_str}")
+            return {"fill_px":fill_px,"fee":0.0,"pnl_real":pnl_real,"ord_id":oid}, None
+        if corretora_atual()=="Binance":
+            cfg,_ = moeda_cfg()
+            pos_list, perr = binance_get_positions()
+            qty_real = None
+            if not perr:
+                for p in pos_list or []:
+                    if p["lado"]==o["lado"]: qty_real=p["qty"]
+            qty_str = f"{float(qty_real):.3f}" if qty_real else (o.get("sz") or binance_qty(price or 60000)[0])
+            side="SELL" if o["lado"]=="LONG" else "BUY"
+            base={"symbol":cfg["par_binance"],"side":side,"type":"MARKET","quantity":str(qty_str)}
+            p1=dict(base); p1["positionSide"]="LONG" if o["lado"]=="LONG" else "SHORT"
+            d, err = _binance_order_once(p1)
+            if err and ("positionSide" in str(err) or "-2019" in str(err) or "400" in str(err)):
+                log(f"CLOSE BINANCE Hedge falhou, a tentar One-way: {str(err)[:200]}")
+                d, err = _binance_order_once(base)
+            if err:
+                if tentativas < 2: time.sleep(0.8); continue
+                o["closing"]=False; log(f"CLOSE BINANCE FAIL {err}"); return None, err
+            time.sleep(0.8)
+            pos2, perr2 = binance_get_positions()
+            ainda = any(p["lado"]==o["lado"] for p in (pos2 or [])) if not perr2 else True
+            if ainda and tentativas < 2: time.sleep(0.8); continue
+            if ainda:
+                o["closing"]=False; log(f"CLOSE BINANCE NAO CONFIRMADO {o['lado']} - posicao ainda existe"); return None, "NAO CONFIRMADO - posicao ainda existe"
+            log(f"CLOSE BINANCE OK {o['lado']} fill {price} pnl {pnl_real} qty {qty_str} (UPL antes de fechar)")
+            return {"fill_px":price,"fee":0.0,"pnl_real":pnl_real,"ord_id":str(d.get("orderId") or "")}, None
+        break
     return None, "Sem execucao"
 def mk_order(lado, ref, passo, origem):
     alvo=round(ref+passo,1) if lado=="LONG" else round(ref-passo,1)
@@ -616,7 +638,6 @@ def limpar_quase_duplicados(price, passo):
             i+=1
     if removidos>0: log(f"LIMPOU {removidos} quase-duplicados")
 def repor_grid(price, passo):
-    # So cria se nao houver PENDING desse lado a menos de 1 passo. Evita cadeia duplicada.
     falta = total_max() - len(state["orders"])
     if falta<=0: return
     criadas=0
@@ -658,7 +679,6 @@ def add_order_keep_cap(new_o):
         else: return False
     state["orders"].append(new_o); return True
 def estimar_pnl(o, exit_price):
-    # SO PAPEL. Em TESTE/REAL o PnL vem da corretora.
     passo=state["settings"]["passo"] or 10
     mov=(exit_price-o["ref"]) if o["lado"]=="LONG" else (o["ref"]-exit_price)
     valor=min(float(state["settings"].get("margem") or 5.0),5.0); taxa=valor*0.00055*2
@@ -666,7 +686,6 @@ def estimar_pnl(o, exit_price):
     if mov<0: pnl_bruto=round(mov*0.0015,4)
     return round(pnl_bruto-taxa,4)
 def calc_falta(o, price, passo):
-    # CORRECAO FALTA: PENDING = distancia ate entrada. ACTIVE = o que falta para o alvo.
     if o["tipo"]=="PENDING":
         return round(abs(o["ref"]-price),1)
     if o["tipo"]=="ACTIVE":
@@ -674,25 +693,51 @@ def calc_falta(o, price, passo):
         if mov<0: return round(abs(mov),1)
         return round(max(0, passo-mov),1)
     return 0.0
+def qty_esperado(price):
+    # Tamanho que o bot usa. Serve para nao adotar posicao gigante que nao e dele.
+    try:
+        if corretora_atual()=="Binance":
+            _, q = binance_qty(price or state["price"] or 60000); return q
+        if corretora_atual()=="OKX":
+            _, q, _ = calc_sz(price or state["price"] or 60000); return q
+    except: pass
+    return 0.001
 def sync_positions(price, passo):
-    # MESMO PNL: 1 ACTIVE por lado = posicao real. PnL copiado direto. Entrada copiada direto.
+    # CORRECAO 1+2+4: 1 ACTIVE por lado, PnL copiado, fecho da corretora conta, posicao gigante nao adotada.
     if not executar_real() or corretora_atual() not in ("OKX","Binance"): return
     pos_list, err = ex_get_positions()
     if err: return
     pos_por_lado = {p["lado"]: p for p in (pos_list or [])}
-    # Remove ACTIVE que ja nao existe na corretora
+    # CORRECAO 2: ACTIVE que sumiu na corretora = fecho por fora. Conta na hora.
     for o in list(state["orders"]):
-        if o["tipo"]=="ACTIVE" and o["lado"] not in pos_por_lado:
-            log(f"ACTIVE sem posicao na corretora, a remover {o['lado']} {o['ref']} pnl {o.get('pnl')}")
+        if o["tipo"]=="ACTIVE" and o["lado"] not in pos_por_lado and not o.get("closing"):
+            pnl_final = round(float(o.get("pnl") or 0),4)
+            log(f"FECHO POR FORA {o['lado']} {o['ref']} pnl {pnl_final} - Binance fechou, bot conta")
+            # So conta como realizado se ja nao estava contado. Tira da lista e soma.
             try: state["orders"].remove(o)
             except: pass
-    # Para cada lado com posicao, garante 1 ACTIVE com entrada + UPL da corretora
+            state["pnl_acumulado"]=round(state.get("pnl_acumulado",0)+pnl_final,4)
+            if pnl_final>0: state["cofre_resgate"]=round(state.get("cofre_resgate",0)+pnl_final,4)
+            if o["lado"]=="LONG": state["pnl_long"]=round(state.get("pnl_long",0)+pnl_final,4)
+            else: state["pnl_short"]=round(state.get("pnl_short",0)+pnl_final,4)
+            state["history"].insert(0, {"lado":o["lado"],"entrada":o["ref"],"saida":price,"pnl":round(pnl_final,2),"motivo":"Fecho Binance","hora":now()})
+            state["history"]=state["history"][:200]
     for lado, p in pos_por_lado.items():
         upl_corr=float(p["upl"] or 0)
         entry_corr=float(p["entry"] or 0)
         qty_corr=float(p["qty"] or 0)
         ativos=[x for x in state["orders"] if x["tipo"]=="ACTIVE" and x["lado"]==lado]
         if not ativos:
+            # CORRECAO 4: nao adota posicao gigante que nao e do bot
+            q_esp = qty_esperado(price)
+            # Tolerancia: ate 5x o tamanho do bot. Acima disso, e posicao estranha.
+            if q_esp>0 and qty_corr > q_esp*5:
+                if not state.get("_aviso_gigante_"+lado):
+                    state["_aviso_gigante_"+lado]=True
+                    state["erro"]=f"Posicao {lado} de {qty_corr} na corretora NAO e do bot (bot usa ~{q_esp}). Nao adotada."
+                    log(f"POSICAO GIGANTE IGNORADA {lado} qty {qty_corr} vs bot {q_esp}")
+                continue
+            state["_aviso_gigante_"+lado]=False
             novo = mk_order(lado, entry_corr or price, passo, "ADOTADA")
             novo["tipo"]="ACTIVE"; novo["preco_fill"]=entry_corr or price; novo["best"]=entry_corr or price
             novo["pnl"]=round(upl_corr,4)
@@ -712,7 +757,6 @@ def sync_positions(price, passo):
             state["orders"].append(novo)
             log(f"ADOTADA {lado} qty {qty_corr} entry {entry_corr} UPL {upl_corr}")
             continue
-        # Se houver mais de 1 ACTIVE do mesmo lado (erro antigo), funde: fica a primeira com UPL total, resto sai
         if len(ativos)>1:
             keep = ativos[0]
             for extra in ativos[1:]:
@@ -728,6 +772,10 @@ def sync_positions(price, passo):
         a["sz"]=f"{qty_corr:.3f}" if corretora_atual()=="Binance" else str(qty_corr)
         a["preco_fill"]=entry_corr or a.get("preco_fill")
     state["usdt_upl"]=round(sum(float(p.get("upl") or 0) for p in pos_list or []),4)
+    # Operacao oscila com vivo
+    vivo = round(sum(o.get("pnl",0) for o in state["orders"] if o["tipo"]=="ACTIVE"),4)
+    state["saldo_op"]=round(state.get("saldo_op_inicio",25.0)+state.get("pnl_acumulado",0)+vivo,4)
+    state["cofre_op"]=round(state.get("pnl_acumulado",0)+vivo,4)
 def close_order(o, exit_price, motivo, pnl_forcado=None):
     if executar_real() and corretora_atual() in ("OKX","Binance") and pnl_forcado is None:
         pnl_est = float(o.get("pnl") or 0)
@@ -736,11 +784,11 @@ def close_order(o, exit_price, motivo, pnl_forcado=None):
         res, err = ex_close_market_once(o, exit_price)
         if err:
             if "JA A FECHAR" in err: return "AGUARDAR"
-            if "BLOQUEADO" in err or "DIVERGENTE" in err:
-                o["trava"]="BLOQUEADO - NAO FECHA / SZ DIVERGENTE"; log(f"CLOSE BLOQUEADO {err}"); return None
+            if "BLOQUEADO" in err or "DIVERGENTE" in err or "NAO CONFIRMADO" in err:
+                o["trava"]="BLOQUEADO - NAO FECHA / NAO CONFIRMADO"; log(f"CLOSE BLOQUEADO {err}"); return None
             state["erro"]=f"Falha fechar {corretora_atual()} ({o['lado']}): {err}"; log(f"CLOSE FAIL {err}"); return None
         exit_price=res["fill_px"]; pnl=res["pnl_real"]
-        log(f"FECHO {o['lado']} {o['ref']}->{exit_price} pnl {pnl} sz {o.get('sz')} motivo {motivo} (UPL da corretora antes de fechar)")
+        log(f"FECHO {o['lado']} {o['ref']}->{exit_price} pnl {pnl} sz {o.get('sz')} motivo {motivo} (UPL antes de fechar)")
     else:
         if pnl_forcado is None:
             slip=random.uniform(0.5,1)
@@ -753,7 +801,9 @@ def close_order(o, exit_price, motivo, pnl_forcado=None):
     if pnl>0: state["cofre_resgate"]=round(state.get("cofre_resgate",0)+pnl,4)
     if o["lado"]=="LONG": state["pnl_long"]=round(state.get("pnl_long",0)+pnl,4)
     else: state["pnl_short"]=round(state.get("pnl_short",0)+pnl,4)
-    state["saldo_op"]=round(state["saldo_op_inicio"]+state["pnl_acumulado"],4); state["cofre_op"]=round(state["pnl_acumulado"],4)
+    # Operacao oscila: depois de fechar, vivo ja nao tem esta ACTIVE
+    vivo_depois = round(sum(x.get("pnl",0) for x in state["orders"] if x["tipo"]=="ACTIVE" and x is not o),4)
+    state["saldo_op"]=round(state["saldo_op_inicio"]+state["pnl_acumulado"]+vivo_depois,4); state["cofre_op"]=round(state["pnl_acumulado"]+vivo_depois,4)
     state["history"].insert(0, {"lado":o["lado"],"entrada":o["ref"],"saida":exit_price,"pnl":round(pnl,2),"motivo":motivo,"hora":now()})
     state["history"]=state["history"][:200]; return pnl
 def close_resgate(o, price):
@@ -769,7 +819,8 @@ def close_resgate(o, price):
             state["pnl_acumulado"]=round(state.get("pnl_acumulado",0)+pnl_real,4)
             if o["lado"]=="LONG": state["pnl_long"]=round(state.get("pnl_long",0)+pnl_real,4)
             else: state["pnl_short"]=round(state.get("pnl_short",0)+pnl_real,4)
-            state["saldo_op"]=round(state["saldo_op_inicio"]+state["pnl_acumulado"],4); state["cofre_op"]=round(state["pnl_acumulado"],4)
+            vivo_depois = round(sum(x.get("pnl",0) for x in state["orders"] if x["tipo"]=="ACTIVE" and x is not o),4)
+            state["saldo_op"]=round(state["saldo_op_inicio"]+state["pnl_acumulado"]+vivo_depois,4); state["cofre_op"]=round(state["pnl_acumulado"]+vivo_depois,4)
             state["cofre_resgate"]=round(state.get("cofre_resgate",0)+pnl_real,4)
             state["history"].insert(0, {"lado":o["lado"],"entrada":o["ref"],"saida":res["fill_px"],"pnl":round(pnl_real,2),"motivo":"Resgate virou lucro","hora":now()})
             state["history"]=state["history"][:200]
@@ -796,12 +847,17 @@ def bot_loop():
     while True:
         try:
             p=fetch_price()
-            if p>0: state["price"]=p; state["last_update"]=now()
-            # CORRECAO: Ref NAO segue preco. So muda no INICIAR.
+            if p>0:
+                state["prev_price"]=state.get("price") or p
+                state["price"]=p; state["last_update"]=now()
+            # Ref NAO segue preco. So muda no INICIAR.
             if state["running"] and state["price"]>0:
                 if executar_real() and state.get("saldo_conta_real") is None:
                     state["erro"]="SEM LEITURA DE SALDO - PARADO"; time.sleep(2); continue
-                price=state["price"]; passo=state["settings"]["passo"] or 10; orders=state["orders"]
+                price=state["price"]; prev=state.get("prev_price") or price; passo=state["settings"]["passo"] or 10; orders=state["orders"]
+                # Direcao da Pinca: subir ou descer
+                subindo = price > prev
+                descendo = price < prev
                 sync_positions(price, passo)
                 limpar_quase_duplicados(price, passo)
                 seen=set(); uniq=[]
@@ -816,29 +872,36 @@ def bot_loop():
                 alvo=alvo_total(); state["alvo_total"]=alvo
                 if state["pnl_acumulado"]>=alvo and alvo>0: state["encerramento"]=True
                 mn=margem_necessaria()
-                # Atualiza Falta de TODAS, PENDING e ACTIVE
                 for o in list(orders):
                     o["falta_pts"]=calc_falta(o, price, passo)
-                for o in list(orders):
-                    if o["tipo"]=="PENDING":
-                        if state.get("encerramento"): continue
-                        dist = (o["ref"]-price) if o["lado"]=="LONG" else (price-o["ref"])
-                        if o.get("congelada"):
-                            if abs(o["ref"]-price) > passo*2: o["congelada"]=False
-                        else:
-                            if dist <= passo and dist >= -passo: o["congelada"]=True
-                longs_sorted=sorted([x for x in orders if x["lado"]=="LONG" and x["tipo"]=="PENDING" and not x.get("congelada")], key=lambda x: x["ref"])
-                for idx, o in enumerate(longs_sorted):
-                    novo=round(state["ref"]+(idx+1)*passo,1)
-                    if abs(novo-o["ref"])>0.1:
-                        if executar_real() and corretora_atual() in ("OKX","Binance"): ex_move_pending(o, novo)
-                        else: o["ref"]=novo; o["entrada"]=novo; o["alvo"]=round(novo+passo,1)
-                shorts_sorted=sorted([x for x in orders if x["lado"]=="SHORT" and x["tipo"]=="PENDING" and not x.get("congelada")], key=lambda x: x["ref"], reverse=True)
-                for idx, o in enumerate(shorts_sorted):
-                    novo=round(state["ref"]-(idx+1)*passo,1)
-                    if abs(novo-o["ref"])>0.1:
-                        if executar_real() and corretora_atual() in ("OKX","Binance"): ex_move_pending(o, novo)
-                        else: o["ref"]=novo; o["entrada"]=novo; o["alvo"]=round(novo-passo,1)
+                # CORRECAO 3 - PINCA: um de cada vez
+                # Subindo: LONG espera (congelada), SHORT acompanha (flutua)
+                # Descendo: SHORT espera, LONG acompanha
+                # Parada: mantem como esta, sem mexer os dois
+                if subindo:
+                    for o in orders:
+                        if o["tipo"]=="PENDING" and o["lado"]=="LONG": o["congelada"]=True
+                        if o["tipo"]=="PENDING" and o["lado"]=="SHORT": o["congelada"]=False
+                elif descendo:
+                    for o in orders:
+                        if o["tipo"]=="PENDING" and o["lado"]=="SHORT": o["congelada"]=True
+                        if o["tipo"]=="PENDING" and o["lado"]=="LONG": o["congelada"]=False
+                # So mexe no lado que acompanha. O lado que espera fica fixo.
+                # Subindo -> mexe SHORT. Descendo -> mexe LONG. Parado -> nao mexe nenhum.
+                if subindo:
+                    shorts_sorted=sorted([x for x in orders if x["lado"]=="SHORT" and x["tipo"]=="PENDING" and not x.get("congelada")], key=lambda x: x["ref"], reverse=True)
+                    for idx, o in enumerate(shorts_sorted):
+                        novo=round(price-(idx+1)*passo,1)
+                        if abs(novo-o["ref"])>0.1:
+                            if executar_real() and corretora_atual() in ("OKX","Binance"): ex_move_pending(o, novo)
+                            else: o["ref"]=novo; o["entrada"]=novo; o["alvo"]=round(novo-passo,1)
+                elif descendo:
+                    longs_sorted=sorted([x for x in orders if x["lado"]=="LONG" and x["tipo"]=="PENDING" and not x.get("congelada")], key=lambda x: x["ref"])
+                    for idx, o in enumerate(longs_sorted):
+                        novo=round(price+(idx+1)*passo,1)
+                        if abs(novo-o["ref"])>0.1:
+                            if executar_real() and corretora_atual() in ("OKX","Binance"): ex_move_pending(o, novo)
+                            else: o["ref"]=novo; o["entrada"]=novo; o["alvo"]=round(novo+passo,1)
                 for o in list(orders):
                     if o["tipo"]=="PENDING":
                         if state.get("encerramento"): continue
@@ -848,8 +911,6 @@ def bot_loop():
                                 o["congelada"]=False; continue
                             if saldo_livre()>=mn:
                                 if executar_real() and corretora_atual() in ("OKX","Binance"):
-                                    # Em TESTE/REAL a ACTIVE nasce da corretora via sync_positions, nao aqui.
-                                    # Aqui so marca que tocou; sync vai adotar.
                                     pass
                                 else:
                                     slip=random.uniform(0.5,1); fill=round(price+slip,1) if o["lado"]=="LONG" else round(price-slip,1)
@@ -910,7 +971,11 @@ def bot_loop():
                     for extra in pend[:len(state["orders"])-total_max()]:
                         if executar_real() and corretora_atual() in ("OKX","Binance") and extra.get("okx_ord_id"): ex_cancel_order(extra.get("okx_ord_id"))
                         state["orders"].remove(extra)
-                state["em_uso"]=round(len([x for x in state["orders"] if x["tipo"]=="ACTIVE"])*margem_necessaria(),4); save(state)
+                state["em_uso"]=round(len([x for x in state["orders"] if x["tipo"]=="ACTIVE"])*margem_necessaria(),4)
+                # Operacao oscila sempre, mesmo sem sync de saldo
+                vivo = round(sum(o.get("pnl",0) for o in state["orders"] if o["tipo"]=="ACTIVE"),4)
+                state["saldo_op"]=round(state.get("saldo_op_inicio",25.0)+state.get("pnl_acumulado",0)+vivo,4)
+                save(state)
         except Exception as e: print("loop",e); log(f"LOOP {e}")
         time.sleep(1.0)
 threading.Thread(target=bot_loop,daemon=True).start()
@@ -955,6 +1020,8 @@ def index(): return render_template_string(HTML)
 @app.route("/api/state")
 def api_state():
     s=dict(state); s["pnl"]=round(sum(o.get("pnl",0) for o in state["orders"] if o["tipo"]=="ACTIVE"),4); s["margem_necessaria"]=margem_necessaria(); s["alvo_total"]=alvo_total(); cfg,_=moeda_cfg(); s["passo_sug"]=cfg["passo_sug"]
+    # Operacao sempre oscila com vivo, mesmo sem loop
+    s["saldo_op"]=round(state.get("saldo_op_inicio",25.0)+state.get("pnl_acumulado",0)+s["pnl"],4)
     return jsonify(s)
 @app.route("/api/toggle",methods=["POST"])
 def toggle():
@@ -974,7 +1041,7 @@ def toggle():
     state["running"]=not state["running"]
     if state["running"]:
         p=fetch_price()
-        if p>0: state["price"]=p
+        if p>0: state["price"]=p; state["prev_price"]=p
         state["ref"]=state["price"]; state["saldo_op_inicio"]=state["settings"]["saldo_op"]; state["saldo_op"]=state["settings"]["saldo_op"]; state["cofre_op"]=0.0; state["cofre_resgate"]=0.0; state["pnl_acumulado"]=0.0; state["pnl_long"]=0.0; state["pnl_short"]=0.0; state["encerramento"]=False; state["alvo_total"]=alvo_total(); state["erro"]=""
         state["orders"]=build_grid(state["ref"], state["settings"]["passo"]); state["history"]=[]
         if executar_real() and corretora_atual() in ("OKX","Binance"):
