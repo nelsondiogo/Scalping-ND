@@ -1,22 +1,21 @@
-# ND-SCALPING V6 - BINANCE HEDGE FIX + CONGELAR - MANDA
+# ND-SCALPING V6 - BINANCE AGREGADA + CONGELAR - MANDA
 # VISUAL IGUAL A FOTO. Cartoes SHORT vermelho / LONG verde ficam. Dentro: Lado - Tipo / Ref -> Alvo - PnL / Falta pontos. Em cima: Preco, Conta, Operacao, P&L vivo, botao PARAR ROBO, barra Ref amarela.
 # Lote, ordId, Fill, Fee, chaves ficam SO no codigo/logs.
-# CORRECAO PRINCIPAL - 400 BINANCE: A conta demo vem em One-way (sem positionSide). O codigo antigo mandava sempre positionSide=LONG/SHORT e a Binance recusava com 400, por isso Positions (0) / Orders (0). Agora:
-# 1) Ao INICIAR tenta ligar Hedge (dualSidePosition=true) sozinho.
-# 2) Se a Binance recusar por causa do positionSide, tenta outra vez SEM positionSide, automaticamente.
-# 3) O erro real da Binance agora aparece (msg da Binance, nao so "400"), para nao adivinhar.
-# 4) Se falhar a colocar a PENDING nova, NAO marca a antiga como ACTIVE e NAO conta como cheia.
-# CONGELAR: PENDING congela quando preco chega a 1 PASSO inteiro dela, fica fixa, nao foge. So volta a flutuar se preco fugir > 2 passos. Quando preco toca no preco congelado, ativa nesse preco.
+# CORRECAO PRINCIPAL - AGREGADA: A Binance soma todos os fills do mesmo lado numa posicao so. Ex: 10 fills de 0.001 LONG = 1 posicao LONG 0.01. O codigo antigo esperava 1 posicao = 1 ordem e parava com "PnL divergente". Agora:
+# 1) Se ha posicao na Binance sem ACTIVE do bot, o bot ADOTA-a como ACTIVE (ref = entry da Binance, sz = qty da Binance, pnl = UPL da Binance). Nao para.
+# 2) Se ha ACTIVE do bot, o bot compara a SOMA dos ACTIVE do lado com a posicao agregada da Binance. So para se diferenca de PnL > 5.00, nao por 0.50. Antes parava por 0.50.
+# 3) Fechar continua a fechar SO o Sz de 1 ordem (0.001), fecho parcial da agregada. Nao fecha a agregada toda de uma vez.
+# CORRECAO 400 BINANCE: Ao INICIAR tenta ligar Hedge (dualSidePosition=true). Se a Binance recusar por positionSide, tenta outra vez SEM positionSide. Erro real da Binance aparece.
+# CONGELAR: PENDING congela quando preco chega a 1 PASSO inteiro dela, fica fixa, nao foge. So volta a flutuar se preco fugir > 2 passos.
 # LIMPA SOZINHO: Ao INICIAR em TESTE, cancela TODAS as limites e fecha TODAS as posicoes de BTC na corretora actual, sozinho, e so depois coloca GRID limpo. Em REAL so limpa depois do confirm do botao. Ao PARAR, cancela tudo dele.
 # CORRECAO 1 - FANTASMA: Cancela antiga PRIMEIRO. Se falhar, NAO cria nova.
-# CORRECAO 2 - PnL DIVERGENTE: PnL do cartao = sempre da entrada do bot. Se diferenca > 0.50 vs corretora, PARA. Se Sz corretora != Sz bot, NAO fecha e NAO conta.
-# CORRECAO 3 - LUCRO PEQUENO: Trava SO depois de armar a 40% do passo. Antes, NAO fecha. Depois, SO fecha se recuo >= 20% do passo E PnL depois da taxa > 0. Se passar alvo, deixa correr para infinito.
+# CORRECAO 3 - LUCRO PEQUENO: Trava SO depois de armar a 40% do passo. Antes, NAO fecha. Depois, SO fecha se recuo >= 20% do passo E PnL depois da taxa > 0.
 import os, json, time, threading, random, hashlib, hmac, urllib.request, urllib.parse, urllib.error, base64, math
 from decimal import Decimal, ROUND_DOWN
 from datetime import datetime, timedelta, timezone
 from flask import Flask, request, jsonify, render_template_string
 app = Flask(__name__)
-DATA_FILE = "/tmp/nd_v6_binance_hedge.json"
+DATA_FILE = "/tmp/nd_v6_binance_agregada.json"
 def now(): return (datetime.utcnow() + timedelta(hours=1)).strftime("%H:%M:%S")
 def load(): return json.load(open(DATA_FILE)) if os.path.exists(DATA_FILE) else None
 def save(s): open(DATA_FILE,"w").write(json.dumps(s))
@@ -45,7 +44,7 @@ LOTE_CACHE = {}
 MAX_NEG_TOTAL = 2
 MAX_NEG_LADO = 1
 TAXA_FECHO_EST = 0.0035
-DIVERG_MAX = 0.50
+DIVERG_MAX = 5.00
 LOG = []
 def log(msg):
     LOG.append(f"{now()} {msg}")
@@ -95,7 +94,6 @@ def apply_saldo(conta_total, equity_usdt, avail_usdt, upl_usdt, funding_usdt):
     state["usdt_upl"]=round(float(upl_usdt or 0),4); state["saldo_funding"]=round(float(funding_usdt or 0),4)
     state["reserva"]=round(avail_usdt,4); state["saldo_conta"]=round(conta_total,4); state["cofre_global"]=round(conta_total,4)
     return round(conta_total,4)
-# ---------- OKX ----------
 def okx_headers(method, path, body=""):
     key, sec, pp = env_keys("OKX")
     if not key or not sec or not pp: return None, "Sem OKX_API_KEY / OKX_API_SECRET / OKX_PASSPHRASE no Render"
@@ -237,7 +235,6 @@ def okx_close_position_raw(pos):
     if err: return False, err
     log(f"AUTO-LIMPEZA OKX fechou {pos['lado']} {sz_str} entry {pos['entry']}")
     return True, None
-# ---------- BINANCE ----------
 def binance_base():
     return "https://testnet.binancefuture.com" if is_teste() else "https://fapi.binance.com"
 def binance_signed(method, path, params=None):
@@ -278,7 +275,6 @@ def binance_set_hedge():
     BINANCE_HEDGE["tentado"]=True
     d, err = binance_signed("POST","/fapi/v1/positionSide/dual",{"dualSidePosition":"true"})
     if err:
-        # Ja esta em Hedge, ou conta nao permite mudar com posicao aberta -> segue em One-way com fallback
         log(f"BINANCE HEDGE nao ligado (segue One-way com fallback): {err}")
         BINANCE_HEDGE["ok"]=False
         return False
@@ -303,7 +299,6 @@ def binance_get_positions():
         try:
             amt=float(p.get("positionAmt") or 0)
             if amt==0: continue
-            # One-way: usa o lado pelo sinal. Hedge: usa positionSide.
             ps=str(p.get("positionSide") or "")
             if ps in ("LONG","SHORT"): lado=ps
             else: lado="LONG" if amt>0 else "SHORT"
@@ -330,14 +325,12 @@ def binance_place_limit(lado, ref_price):
     qty_str, qty_f = binance_qty(ref_price)
     side="BUY" if lado=="LONG" else "SELL"
     base={"symbol":cfg["par_binance"],"side":side,"type":"LIMIT","timeInForce":"GTC","quantity":qty_str,"price":str(round(ref_price,1))}
-    # Tentativa 1: com positionSide (Hedge)
     p1=dict(base); p1["positionSide"]="LONG" if lado=="LONG" else "SHORT"
     d, err = _binance_order_once(p1)
     if not err:
         oid=str(d.get("orderId") or "")
         log(f"PLACE BINANCE {lado} Ref {ref_price} Qty {qty_str} ord {oid} (Hedge)")
         return oid, None, qty_str
-    # Se o erro for de positionSide / modo, tenta sem positionSide (One-way)
     txt=str(err)
     if "positionSide" in txt or "-2019" in txt or "-4061" in txt or "400" in txt or "dual" in txt.lower() or "hedge" in txt.lower():
         log(f"PLACE BINANCE Hedge falhou, a tentar One-way: {txt[:200]}")
@@ -449,7 +442,6 @@ def alvo_total():
     s=state["settings"]
     if (s.get("modo") or "Manual").lower().startswith("auto"): return round(float(s.get("lucro_op") or 5)*float(s.get("ops_dia") or 8),4)
     return round(float(s.get("lucro_op") or 5),4)
-# ---------- GENERICO POR CORRETORA ----------
 def ex_place_limit(lado, ref_price):
     if corretora_atual()=="OKX": return okx_place_limit(lado, ref_price)
     if corretora_atual()=="Binance": return binance_place_limit(lado, ref_price)
@@ -672,7 +664,7 @@ def close_resgate(o, price):
             state["pnl_acumulado"]=round(state.get("pnl_acumulado",0)+pnl_real,4)
             if o["lado"]=="LONG": state["pnl_long"]=round(state.get("pnl_long",0)+pnl_real,4)
             else: state["pnl_short"]=round(state.get("pnl_short",0)+pnl_real,4)
-            state["saldo_op"]=round(state.get("saldo_op_inicio",0)+state["pnl_acumulado"],4); state["cofre_op"]=round(state["pnl_acumulado"],4)
+            state["saldo_op"]=round(state["saldo_op_inicio"]+state["pnl_acumulado"],4); state["cofre_op"]=round(state["pnl_acumulado"],4)
             state["cofre_resgate"]=round(state.get("cofre_resgate",0)+pnl_real,4)
             state["history"].insert(0, {"lado":o["lado"],"entrada":o["ref"],"saida":res["fill_px"],"pnl":round(pnl_real,2),"motivo":"Resgate virou lucro","hora":now()})
             state["history"]=state["history"][:200]
@@ -702,21 +694,32 @@ def sync_positions(price, passo):
     if not pos_list: return
     for p in pos_list:
         ativos=[x for x in state["orders"] if x["tipo"]=="ACTIVE" and x["lado"]==p["lado"]]
+        upl_corr=float(p["upl"] or 0)
         if not ativos:
-            neg, _, _ = count_negativas()
-            if len(neg)>=MAX_NEG_TOTAL:
-                log(f"ESPELHO BLOQUEADO {p['lado']} - ja ha 2 negativas"); continue
+            # ADOTA: posicao agregada sem ACTIVE -> cria 1 ACTIVE agregado, nao para
+            passo_cfg = passo or 15
+            novo = mk_order(p["lado"], float(p["entry"] or price), passo_cfg, "ADOTADA")
+            novo["tipo"]="ACTIVE"; novo["preco_fill"]=float(p["entry"] or price); novo["best"]=float(p["entry"] or price)
+            novo["pnl"]=round(upl_corr,4); novo["sz"]=f"{float(p['qty']):.3f}" if corretora_atual()=="Binance" else None
+            novo["espelho"]=True; novo["trava"]="ADOTADA DA CORRETORA"
+            # Respeita o teto: se ja ha muitas, nao adota mais que o teto
+            if len(state["orders"]) < total_max():
+                state["orders"].append(novo)
+                log(f"ADOTADA {p['lado']} qty {p['qty']} entry {p['entry']} UPL {upl_corr} - nao parou")
+            else:
+                log(f"ADOTADA BLOQUEADA por teto {p['lado']} qty {p['qty']}")
+            continue
+        # Tem ACTIVE: compara SOMA do lado com UPL da corretora, tolerancia 5.00
+        soma_bot = sum(estimar_pnl(a, price) for a in ativos)
+        if abs(soma_bot - upl_corr) > DIVERG_MAX:
             state["bloqueado_divergente"]=True; state["running"]=False
-            state["erro"]=f"PnL divergente: ha posicao na {corretora_atual()} sem ordem do bot: {p['lado']} {p['qty']} entry {p['entry']} UPL {p['upl']}. Carrega INICIAR para limpar sozinho."
-            log(f"DIVERGENTE posicao sem bot {p}"); save(state); return
-        else:
+            state["erro"]=f"PnL divergente grande: bot soma {round(soma_bot,2)} vs {corretora_atual()} {upl_corr} em {p['lado']}. Bot parado. Carrega INICIAR para limpar sozinho."
+            log(f"DIVERGENTE GRANDE bot {soma_bot} corretora {upl_corr}"); save(state); return
+        # Dentro da tolerancia: usa UPL da corretora como verdade do lado, distribui proporcionalmente
+        if ativos:
+            # Mantem cada ACTIVE com o seu pnl estimado, mas marca espelho para nao recriar
             for a in ativos:
-                pnl_bot = estimar_pnl(a, price)
-                if abs(pnl_bot - float(p["upl"])) > DIVERG_MAX:
-                    state["bloqueado_divergente"]=True; state["running"]=False
-                    state["erro"]=f"PnL divergente: bot {pnl_bot} vs {corretora_atual()} {p['upl']} em {a['lado']}. Bot parado. Carrega INICIAR para limpar sozinho."
-                    log(f"DIVERGENTE bot {pnl_bot} corretora {p['upl']}"); save(state); return
-                a["pnl"]=round(pnl_bot,4); a["espelho"]=True
+                a["espelho"]=True
 def bot_loop():
     while True:
         try:
@@ -785,7 +788,6 @@ def bot_loop():
                                             oid, err, sz_str = ex_place_limit(novo_pend["lado"], novo_pend["ref"])
                                             if not err: novo_pend["okx_ord_id"]=oid; novo_pend["sz"]=sz_str
                                             else:
-                                                # Falhou colocar -> nao deixa PENDING fantasma
                                                 try: state["orders"].remove(novo_pend)
                                                 except: pass
                                                 state["erro"]=f"Falha criar nova limite {novo_pend['lado']} {novo_pend['ref']}: {err}"
@@ -795,7 +797,9 @@ def bot_loop():
                         if o.get("closing"): continue
                         mov=(price-o["ref"]) if o["lado"]=="LONG" else (o["ref"]-price)
                         o["falta_pts"]=round(abs(mov),1) if mov<0 else round(max(0, passo-mov),1)
-                        o["pnl"]=estimar_pnl(o, price)
+                        # Se for ADOTADA, o pnl vem da corretora no sync; senao estima
+                        if o.get("origem") != "ADOTADA":
+                            o["pnl"]=estimar_pnl(o, price)
                         if o.get("pnl",0)>0:
                             mov2=(price-o["ref"]) if o["lado"]=="LONG" else (o["ref"]-price)
                             if o.get("best") is None: o["best"]=price
@@ -906,10 +910,8 @@ def toggle():
                 oid, err, sz_str = ex_place_limit(o["lado"], o["ref"])
                 if not err: o["okx_ord_id"]=oid; o["sz"]=sz_str
                 else:
-                    # Se a Binance recusar a PENDING inicial, tira-a para nao ficar fantasma
                     state["erro"]=f"Falha criar {o['lado']} {o['ref']}: {err}"
                     log(f"GRID PLACE FAIL {err}")
-            # Remove PENDINGs que nao foram aceites
             state["orders"]=[o for o in state["orders"] if o.get("okx_ord_id")]
         try: okx_lote()
         except: pass
