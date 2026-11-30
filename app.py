@@ -1,18 +1,22 @@
-# ND-SCALPING V6 - BINANCE EXECUCAO + CONGELAR - MANDA
+# ND-SCALPING V6 - BINANCE HEDGE FIX + CONGELAR - MANDA
 # VISUAL IGUAL A FOTO. Cartoes SHORT vermelho / LONG verde ficam. Dentro: Lado - Tipo / Ref -> Alvo - PnL / Falta pontos. Em cima: Preco, Conta, Operacao, P&L vivo, botao PARAR ROBO, barra Ref amarela.
 # Lote, ordId, Fill, Fee, chaves ficam SO no codigo/logs.
-# NOVO 1 - BINANCE LE O BOT: Binance agora coloca limite de verdade, cancela, fecha e limpa sozinha, igual a OKX. Antes so simulava por dentro. Agora Positions/Orders na Binance mostram o GRID real.
-# NOVO 2 - CONGELAR: PENDING congela quando preco chega a 1 PASSO inteiro dela, fica fixa, nao foge. So volta a flutuar se preco fugir > 2 passos. Quando preco toca no preco congelado, ativa nesse preco, nao muda.
+# CORRECAO PRINCIPAL - 400 BINANCE: A conta demo vem em One-way (sem positionSide). O codigo antigo mandava sempre positionSide=LONG/SHORT e a Binance recusava com 400, por isso Positions (0) / Orders (0). Agora:
+# 1) Ao INICIAR tenta ligar Hedge (dualSidePosition=true) sozinho.
+# 2) Se a Binance recusar por causa do positionSide, tenta outra vez SEM positionSide, automaticamente.
+# 3) O erro real da Binance agora aparece (msg da Binance, nao so "400"), para nao adivinhar.
+# 4) Se falhar a colocar a PENDING nova, NAO marca a antiga como ACTIVE e NAO conta como cheia.
+# CONGELAR: PENDING congela quando preco chega a 1 PASSO inteiro dela, fica fixa, nao foge. So volta a flutuar se preco fugir > 2 passos. Quando preco toca no preco congelado, ativa nesse preco.
 # LIMPA SOZINHO: Ao INICIAR em TESTE, cancela TODAS as limites e fecha TODAS as posicoes de BTC na corretora actual, sozinho, e so depois coloca GRID limpo. Em REAL so limpa depois do confirm do botao. Ao PARAR, cancela tudo dele.
 # CORRECAO 1 - FANTASMA: Cancela antiga PRIMEIRO. Se falhar, NAO cria nova.
 # CORRECAO 2 - PnL DIVERGENTE: PnL do cartao = sempre da entrada do bot. Se diferenca > 0.50 vs corretora, PARA. Se Sz corretora != Sz bot, NAO fecha e NAO conta.
 # CORRECAO 3 - LUCRO PEQUENO: Trava SO depois de armar a 40% do passo. Antes, NAO fecha. Depois, SO fecha se recuo >= 20% do passo E PnL depois da taxa > 0. Se passar alvo, deixa correr para infinito.
-import os, json, time, threading, random, hashlib, hmac, urllib.request, urllib.parse, base64, math
+import os, json, time, threading, random, hashlib, hmac, urllib.request, urllib.parse, urllib.error, base64, math
 from decimal import Decimal, ROUND_DOWN
 from datetime import datetime, timedelta, timezone
 from flask import Flask, request, jsonify, render_template_string
 app = Flask(__name__)
-DATA_FILE = "/tmp/nd_v6_binance_exec.json"
+DATA_FILE = "/tmp/nd_v6_binance_hedge.json"
 def now(): return (datetime.utcnow() + timedelta(hours=1)).strftime("%H:%M:%S")
 def load(): return json.load(open(DATA_FILE)) if os.path.exists(DATA_FILE) else None
 def save(s): open(DATA_FILE,"w").write(json.dumps(s))
@@ -106,7 +110,7 @@ def okx_post(path, payload):
     req=urllib.request.Request(f"https://www.okx.com{path}", data=body.encode(), headers=h, method="POST")
     try:
         with urllib.request.urlopen(req, timeout=6) as r: d=json.loads(r.read().decode())
-    except Exception as e: return None, f"OKX POST {path}: {str(e)[:150]}"
+    except Exception as e: return None, f"OKX POST {path}: {str(e)[:200]}"
     if d.get("code")!="0": return None, f"OKX code {d.get('code')}: {d.get('msg')}"
     return d, None
 def okx_get(path):
@@ -115,7 +119,7 @@ def okx_get(path):
     req=urllib.request.Request(f"https://www.okx.com{path}", headers=h)
     try:
         with urllib.request.urlopen(req, timeout=6) as r: d=json.loads(r.read().decode())
-    except Exception as e: return None, f"OKX GET {path}: {str(e)[:150]}"
+    except Exception as e: return None, f"OKX GET {path}: {str(e)[:200]}"
     if d.get("code")!="0": return None, f"OKX code {d.get('code')}: {d.get('msg')}"
     return d, None
 def okx_set_leverage():
@@ -247,7 +251,11 @@ def binance_signed(method, path, params=None):
     req=urllib.request.Request(url, headers={"X-MBX-APIKEY":key}, method=method)
     try:
         with urllib.request.urlopen(req, timeout=6) as r: d=json.loads(r.read().decode())
-    except Exception as e: return None, f"Binance {path}: {str(e)[:200]}"
+    except urllib.error.HTTPError as e:
+        try: body=e.read().decode()
+        except: body=""
+        return None, f"Binance {path}: HTTP {e.code} {body[:300]}"
+    except Exception as e: return None, f"Binance {path}: {str(e)[:300]}"
     if isinstance(d, dict) and d.get("code") not in (None,0):
         return None, f"Binance code {d.get('code')}: {d.get('msg')}"
     return d, None
@@ -264,6 +272,19 @@ def binance_set_leverage():
     d, err = binance_signed("POST","/fapi/v1/leverage",{"symbol":cfg["par_binance"],"leverage":str(alav)})
     if err: log(f"BINANCE LEVERAGE FAIL {err}"); return False
     state["alav_txt"]=f"{alav}x"; return True
+BINANCE_HEDGE = {"tentado":False,"ok":False}
+def binance_set_hedge():
+    if BINANCE_HEDGE["tentado"]: return BINANCE_HEDGE["ok"]
+    BINANCE_HEDGE["tentado"]=True
+    d, err = binance_signed("POST","/fapi/v1/positionSide/dual",{"dualSidePosition":"true"})
+    if err:
+        # Ja esta em Hedge, ou conta nao permite mudar com posicao aberta -> segue em One-way com fallback
+        log(f"BINANCE HEDGE nao ligado (segue One-way com fallback): {err}")
+        BINANCE_HEDGE["ok"]=False
+        return False
+    BINANCE_HEDGE["ok"]=True
+    log("BINANCE HEDGE ligado")
+    return True
 def binance_qty(price):
     if price<=0: price=state["price"] or 60000
     valor=min(float(state["settings"].get("margem") or 5.0),5.0); alav=float(state["settings"].get("alav") or 15)
@@ -282,7 +303,11 @@ def binance_get_positions():
         try:
             amt=float(p.get("positionAmt") or 0)
             if amt==0: continue
-            out.append({"lado":"LONG" if amt>0 else "SHORT","pos_contratos":abs(amt),"qty":abs(amt),"entry":float(p.get("entryPrice") or 0),"upl":float(p.get("unRealizedProfit") or 0),"margin":0.0})
+            # One-way: usa o lado pelo sinal. Hedge: usa positionSide.
+            ps=str(p.get("positionSide") or "")
+            if ps in ("LONG","SHORT"): lado=ps
+            else: lado="LONG" if amt>0 else "SHORT"
+            out.append({"lado":lado,"pos_contratos":abs(amt),"qty":abs(amt),"entry":float(p.get("entryPrice") or 0),"upl":float(p.get("unRealizedProfit") or 0),"margin":0.0})
         except: pass
     return out, None
 def binance_get_pending():
@@ -298,23 +323,48 @@ def binance_cancel_order(ord_id):
         if "-2011" in err or "Unknown order" in err: return True, None
         return False, err
     return True, None
+def _binance_order_once(params):
+    return binance_signed("POST","/fapi/v1/order",params)
 def binance_place_limit(lado, ref_price):
     cfg,_ = moeda_cfg()
     qty_str, qty_f = binance_qty(ref_price)
     side="BUY" if lado=="LONG" else "SELL"
-    d, err = binance_signed("POST","/fapi/v1/order",{"symbol":cfg["par_binance"],"side":side,"positionSide":"LONG" if lado=="LONG" else "SHORT","type":"LIMIT","timeInForce":"GTC","quantity":qty_str,"price":str(round(ref_price,1))})
-    if err: return None, err, qty_str
-    oid=str(d.get("orderId") or "")
-    log(f"PLACE BINANCE {lado} Ref {ref_price} Qty {qty_str} ord {oid}")
-    return oid, None, qty_str
+    base={"symbol":cfg["par_binance"],"side":side,"type":"LIMIT","timeInForce":"GTC","quantity":qty_str,"price":str(round(ref_price,1))}
+    # Tentativa 1: com positionSide (Hedge)
+    p1=dict(base); p1["positionSide"]="LONG" if lado=="LONG" else "SHORT"
+    d, err = _binance_order_once(p1)
+    if not err:
+        oid=str(d.get("orderId") or "")
+        log(f"PLACE BINANCE {lado} Ref {ref_price} Qty {qty_str} ord {oid} (Hedge)")
+        return oid, None, qty_str
+    # Se o erro for de positionSide / modo, tenta sem positionSide (One-way)
+    txt=str(err)
+    if "positionSide" in txt or "-2019" in txt or "-4061" in txt or "400" in txt or "dual" in txt.lower() or "hedge" in txt.lower():
+        log(f"PLACE BINANCE Hedge falhou, a tentar One-way: {txt[:200]}")
+        d2, err2 = _binance_order_once(base)
+        if not err2:
+            oid=str(d2.get("orderId") or "")
+            log(f"PLACE BINANCE {lado} Ref {ref_price} Qty {qty_str} ord {oid} (One-way)")
+            return oid, None, qty_str
+        return None, err2, qty_str
+    return None, err, qty_str
 def binance_close_position_raw(pos):
     cfg,_ = moeda_cfg()
     qty_str=f"{float(pos['qty']):.3f}"
     side="SELL" if pos["lado"]=="LONG" else "BUY"
-    d, err = binance_signed("POST","/fapi/v1/order",{"symbol":cfg["par_binance"],"side":side,"positionSide":"LONG" if pos["lado"]=="LONG" else "SHORT","type":"MARKET","quantity":qty_str})
-    if err: return False, err
-    log(f"AUTO-LIMPEZA BINANCE fechou {pos['lado']} {qty_str} entry {pos['entry']}")
-    return True, None
+    base={"symbol":cfg["par_binance"],"side":side,"type":"MARKET","quantity":qty_str}
+    p1=dict(base); p1["positionSide"]="LONG" if pos["lado"]=="LONG" else "SHORT"
+    d, err = _binance_order_once(p1)
+    if not err:
+        log(f"AUTO-LIMPEZA BINANCE fechou {pos['lado']} {qty_str} entry {pos['entry']} (Hedge)")
+        return True, None
+    if "positionSide" in str(err) or "-2019" in str(err) or "400" in str(err):
+        d2, err2 = _binance_order_once(base)
+        if not err2:
+            log(f"AUTO-LIMPEZA BINANCE fechou {pos['lado']} {qty_str} entry {pos['entry']} (One-way)")
+            return True, None
+        return False, err2
+    return False, err
 def bybit_balance():
     key, sec, _ = env_keys("BYBIT")
     if not key or not sec: return None, "Sem BYBIT_API_KEY / BYBIT_API_SECRET no Render"
@@ -324,7 +374,7 @@ def bybit_balance():
     req=urllib.request.Request(f"https://api.bybit.com/v5/account/wallet-balance?{qs}", headers=h)
     try:
         with urllib.request.urlopen(req, timeout=6) as r: d=json.loads(r.read().decode())
-    except Exception as e: return None, f"Bybit wallet-balance: {str(e)[:150]}"
+    except Exception as e: return None, f"Bybit wallet-balance: {str(e)[:200]}"
     if d.get("retCode")!=0: return None, f"Bybit code {d.get('retCode')}: {d.get('retMsg')}"
     total_eq=0.0; usdt_eq=0.0; usdt_avail=0.0; usdt_upl=0.0
     for acc in d.get("result",{}).get("list",[]):
@@ -348,7 +398,7 @@ def bitget_balance():
     req=urllib.request.Request(f"https://api.bitget.com{path}", headers=h)
     try:
         with urllib.request.urlopen(req, timeout=6) as r: d=json.loads(r.read().decode())
-    except Exception as e: return None, f"Bitget accounts: {str(e)[:150]}"
+    except Exception as e: return None, f"Bitget accounts: {str(e)[:200]}"
     if d.get("code")!="00000": return None, f"Bitget code {d.get('code')}: {d.get('msg')}"
     equity=0.0; avail=0.0; upl=0.0
     for acc in d.get("data",[]):
@@ -384,7 +434,7 @@ def sync_saldo_real():
         else:
             state["saldo_conta_real"]=None; state["chaves"]=f"ERRO A LER {corr} - NAO OPERA"; state["erro"]=err or ""; log(f"SALDO FAIL {corr}: {err}"); return False
     except Exception as e:
-        state["saldo_conta_real"]=None; state["erro"]=str(e)[:150]; return False
+        state["saldo_conta_real"]=None; state["erro"]=str(e)[:200]; return False
 def sync_thread():
     while True:
         try: sync_saldo_real()
@@ -424,7 +474,9 @@ def ex_close_position_raw(pos):
     return False, "Sem execucao"
 def ex_set_leverage():
     if corretora_atual()=="OKX": return okx_set_leverage()
-    if corretora_atual()=="Binance": return binance_set_leverage()
+    if corretora_atual()=="Binance":
+        binance_set_hedge()
+        return binance_set_leverage()
     return True
 def ex_auto_limpeza():
     if not executar_real(): return True, None
@@ -514,10 +566,14 @@ def ex_close_market_once(o, price):
         qty_str = o.get("sz")
         if not qty_str: qty_str, _ = binance_qty(price or 60000)
         side="SELL" if o["lado"]=="LONG" else "BUY"
-        d, err = binance_signed("POST","/fapi/v1/order",{"symbol":cfg["par_binance"],"side":side,"positionSide":"LONG" if o["lado"]=="LONG" else "SHORT","type":"MARKET","quantity":str(qty_str)})
+        base={"symbol":cfg["par_binance"],"side":side,"type":"MARKET","quantity":str(qty_str)}
+        p1=dict(base); p1["positionSide"]="LONG" if o["lado"]=="LONG" else "SHORT"
+        d, err = _binance_order_once(p1)
+        if err and ("positionSide" in str(err) or "-2019" in str(err) or "400" in str(err)):
+            log(f"CLOSE BINANCE Hedge falhou, a tentar One-way: {str(err)[:200]}")
+            d, err = _binance_order_once(base)
         if err:
             o["closing"]=False; log(f"CLOSE BINANCE FAIL {err}"); return None, err
-        # PnL real via posicao: usa estimativa do bot com taxa, validada por sync seguinte
         mov=(price-o["ref"]) if o["lado"]=="LONG" else (o["ref"]-price)
         try: qty_f=float(qty_str)
         except: qty_f=0.001
@@ -616,7 +672,7 @@ def close_resgate(o, price):
             state["pnl_acumulado"]=round(state.get("pnl_acumulado",0)+pnl_real,4)
             if o["lado"]=="LONG": state["pnl_long"]=round(state.get("pnl_long",0)+pnl_real,4)
             else: state["pnl_short"]=round(state.get("pnl_short",0)+pnl_real,4)
-            state["saldo_op"]=round(state["saldo_op_inicio"]+state["pnl_acumulado"],4); state["cofre_op"]=round(state["pnl_acumulado"],4)
+            state["saldo_op"]=round(state.get("saldo_op_inicio",0)+state["pnl_acumulado"],4); state["cofre_op"]=round(state["pnl_acumulado"],4)
             state["cofre_resgate"]=round(state.get("cofre_resgate",0)+pnl_real,4)
             state["history"].insert(0, {"lado":o["lado"],"entrada":o["ref"],"saida":res["fill_px"],"pnl":round(pnl_real,2),"motivo":"Resgate virou lucro","hora":now()})
             state["history"]=state["history"][:200]
@@ -684,12 +740,10 @@ def bot_loop():
                 alvo=alvo_total(); state["alvo_total"]=alvo
                 if state["pnl_acumulado"]>=alvo and alvo>0: state["encerramento"]=True
                 mn=margem_necessaria()
-                # CONGELAR - NOVO: congela a 1 PASSO inteiro, descongela so se fugir > 2 passos
                 for o in list(orders):
                     if o["tipo"]=="PENDING":
                         if state.get("encerramento"): o["pnl"]=0.0; o["falta_pts"]=0.0; continue
                         dist = (o["ref"]-price) if o["lado"]=="LONG" else (price-o["ref"])
-                        # dist = distancia do preco ate a ordem, sempre positiva quando ordem esta a frente
                         if o.get("congelada"):
                             if abs(o["ref"]-price) > passo*2: o["congelada"]=False
                         else:
@@ -730,6 +784,11 @@ def bot_loop():
                                         if executar_real() and corretora_atual() in ("OKX","Binance"):
                                             oid, err, sz_str = ex_place_limit(novo_pend["lado"], novo_pend["ref"])
                                             if not err: novo_pend["okx_ord_id"]=oid; novo_pend["sz"]=sz_str
+                                            else:
+                                                # Falhou colocar -> nao deixa PENDING fantasma
+                                                try: state["orders"].remove(novo_pend)
+                                                except: pass
+                                                state["erro"]=f"Falha criar nova limite {novo_pend['lado']} {novo_pend['ref']}: {err}"
                         elif not toca: o["pnl"]=0.0; o["falta_pts"]=0.0; o["trava"]=""
                 for o in list(orders):
                     if o["tipo"]=="ACTIVE":
@@ -846,6 +905,12 @@ def toggle():
             for o in state["orders"]:
                 oid, err, sz_str = ex_place_limit(o["lado"], o["ref"])
                 if not err: o["okx_ord_id"]=oid; o["sz"]=sz_str
+                else:
+                    # Se a Binance recusar a PENDING inicial, tira-a para nao ficar fantasma
+                    state["erro"]=f"Falha criar {o['lado']} {o['ref']}: {err}"
+                    log(f"GRID PLACE FAIL {err}")
+            # Remove PENDINGs que nao foram aceites
+            state["orders"]=[o for o in state["orders"] if o.get("okx_ord_id")]
         try: okx_lote()
         except: pass
         state["execucao"]=f"{corretora_atual()} {'DEMO' if is_teste() else 'REAL'}" if executar_real() else "PAPEL"
@@ -869,7 +934,7 @@ def settings():
         state["saldo_conta"]=d.get("saldo_conta",state["saldo_conta"]); state["saldo_conta_inicio"]=state["saldo_conta"]; state["cofre_global"]=state["saldo_conta"]
     state["saldo_op"]=d.get("saldo_op",state["saldo_op"]); state["saldo_op_inicio"]=state["saldo_op"]; state["alvo_total"]=alvo_total()
     state["saldo_conta_real"]=None; state["chaves"]="A VERIFICAR"
-    LOTE_CACHE.clear()
+    LOTE_CACHE.clear(); BINANCE_HEDGE["tentado"]=False; BINANCE_HEDGE["ok"]=False
     save(state); return jsonify({"ok":True})
 if __name__=="__main__":
     port=int(os.environ.get("PORT",5000)); app.run(host="0.0.0.0",port=port)
