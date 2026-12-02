@@ -1,6 +1,8 @@
-# ND-SCALPING V6 - SO BYBIT - VIRA SEM FECHAR + ESTACIONADA SEGUE + NOME DENTRO DO QUADRO
-# CORRECAO DESTA VERSAO (1, so desenho, nada muda no dinheiro):
-# 1. NOME PRESO DENTRO DO QUADRO: antes, quando a linha LONG ficava mesmo no topo, o nome por cima saia do quadro e ficava cortado. Agora: se a linha LONG esta mesmo no topo, o nome escreve POR BAIXO da linha. Se a linha SHORT esta mesmo em baixo, o nome escreve POR CIMA. Nunca sai do quadro. Nos outros casos fica como antes: LONG por cima, SHORT por baixo.
+# ND-SCALPING V6 - SO BYBIT - VIRA SEM FECHAR + ESTACIONADA SEGUE + ERRO DO INICIAR VISIVEL
+# CORRECAO DESTA VERSAO (1, so mostra o erro, nada muda no dinheiro):
+# PROBLEMA: carregar INICIAR no REAL falhava em silencio. O botao voltava a verde INICIAR BOT, ordens ficavam -, Lucro obtido ficava velho +1.180255, e nenhum erro aparecia. O utilizador pensava que ligou e nao ligou.
+# CAUSA: o /api/toggle devolvia erro 400 (saldo, alavancagem, limpeza) mas nao guardava a mensagem em state["erro"], e o botao no navegador ignorava a resposta de erro. Por isso o Dashboard nao mostrava nada.
+# CORRECAO: 1) no /api/toggle, cada falha antes de ligar guarda a mensagem em state["erro"] e grava. 2) no botao INICIAR, se a resposta vier com erro, mostra alert com a mensagem exata e recarrega. 3) o Dashboard mostra state["erro"] em vermelho. Agora, se falhar, sabes logo se foi saldo, alavancagem, limpeza ou preco.
 # REGRAS QUE FICAM:
 # 1. NUNCA REALIZAR PERDA: a unica forma de fechar e a trava com lucro liquido > 0.
 # 2. VIRA SEM FECHAR: 1 ACTIVE a perder + preco toca na PENDING oposta -> TROCA sem fechar. ACTIVE fica ESTACIONADA como PENDING no mesmo preco, sem ir para o Historico, sem pagar taxa de fecho. Oposta ATIVA. Continua 1 ACTIVE + 1 PENDING. Nunca 2 ACTIVE.
@@ -12,12 +14,12 @@
 # 8. PASSO NAO ESTA NO CODIGO: passo vem SO dos Ajustes. Se passo = 0, bot nao arranca.
 # 9. PENDENTE NAO PAGA TAXA: cancelar e recolocar LIMIT e gratis. Taxa so quando enche. Por ordem: 2 taxas maker 0.0001 = cerca de 0.012 USDT para 0.001 BTC a 60000.
 # 10. SALDO NAO ESTA NO CODIGO: lido em tempo real a Bybit a cada 10 seg. Chaves SO no Environment do Render. PAPEL mostra real mas opera com simulado. REAL usa real limitado ao Ajuste.
-# 11. PASSO 15 E PEQUENO: com 0.001 BTC, taxa ida e volta = 0.011882 USDT. Passo 15 da bruto 0.015000, liquido 0.003118. Passo 25 da liquido 0.013118. Passo 30 da liquido 0.018118. Usa 25 ou 30 nos Ajustes.
+# 11. PASSO 15 E PEQUENO: com 0.001 BTC, taxa ida e volta = 0.011882 USDT. Passo 15 da bruto 0.015000, liquido 0.003118. Passo 25 da liquido 0.013118. Passo 35 da liquido 0.023118. Usa 35 nos Ajustes para o teste REAL.
 import os, json, time, threading, hashlib, hmac, urllib.request, urllib.parse, urllib.error
 from datetime import datetime, timedelta
 from flask import Flask, request, jsonify, render_template_string
 app = Flask(__name__)
-DATA_FILE = "/tmp/nd_v6_bybit_nome_quadro.json"
+DATA_FILE = "/tmp/nd_v6_bybit_erro_iniciar.json"
 def now():
     return (datetime.utcnow() + timedelta(hours=1)).strftime("%H:%M:%S")
 def load():
@@ -541,13 +543,13 @@ def bot_loop():
 threading.Thread(target=bot_loop, daemon=True).start()
 HTML = '''
 <!DOCTYPE html><html><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>ND-SCALPING</title><style>
-*{box-sizing:border-box}body{margin:0;background:#f2f2f2;color:#111;font-family:Arial,sans-serif;padding-bottom:90px}.top{background:#fff;padding:10px 12px;position:sticky;top:0;border-bottom:1px solid #ddd}.top b{color:#111;font-size:22px}.small{color:#666;font-size:12px}.card{background:#fff;margin:10px;border-radius:10px;padding:12px;border:1px solid #e5e5e5}.green{color:#0a8a3a}.red{color:#d32f2f}.big{font-size:24px;font-weight:bold}.grid{display:flex;gap:8px}.box{flex:1;border-radius:8px;padding:8px;background:#f8f8f8}.short{border-left:4px solid #d32f2f}.long{border-left:4px solid #0a8a3a}.refbar{background:#fff3cd;color:#111;text-align:center;padding:6px;border-radius:6px;font-weight:bold;margin:8px 0;border:1px solid #eee}.ord{border-bottom:1px solid #eee;padding:6px 0;font-size:13px}.estac{background:#fff3cd;border:1px solid #e6c200;border-radius:6px;padding:4px 6px;font-weight:bold}.btn{width:100%;padding:14px;border:0;border-radius:8px;font-weight:bold;font-size:16px;cursor:pointer}.btn-start{background:#0a8a3a;color:#fff}.btn-stop{background:#d32f2f;color:#fff}.btn-save{background:#1976d2;color:#fff;padding:12px}.inp{width:100%;padding:10px;border-radius:6px;border:1px solid #ccc;background:#fff;color:#111;margin:4px 0 10px}label{font-size:13px;color:#333}.tabs{position:fixed;bottom:0;left:0;right:0;display:flex;background:#fff;border-top:1px solid #ddd}.tabs button{flex:1;padding:14px;background:none;border:0;color:#888;font-weight:bold}.tabs button.on{color:#0a8a3a}.hidden{display:none}.histline{border-bottom:1px solid #eee;padding:6px 0;font-size:12px}.erro{color:#d32f2f;font-size:12px}
+*{box-sizing:border-box}body{margin:0;background:#f2f2f2;color:#111;font-family:Arial,sans-serif;padding-bottom:90px}.top{background:#fff;padding:10px 12px;position:sticky;top:0;border-bottom:1px solid #ddd}.top b{color:#111;font-size:22px}.small{color:#666;font-size:12px}.card{background:#fff;margin:10px;border-radius:10px;padding:12px;border:1px solid #e5e5e5}.green{color:#0a8a3a}.red{color:#d32f2f}.big{font-size:24px;font-weight:bold}.grid{display:flex;gap:8px}.box{flex:1;border-radius:8px;padding:8px;background:#f8f8f8}.short{border-left:4px solid #d32f2f}.long{border-left:4px solid #0a8a3a}.refbar{background:#fff3cd;color:#111;text-align:center;padding:6px;border-radius:6px;font-weight:bold;margin:8px 0;border:1px solid #eee}.ord{border-bottom:1px solid #eee;padding:6px 0;font-size:13px}.estac{background:#fff3cd;border:1px solid #e6c200;border-radius:6px;padding:4px 6px;font-weight:bold}.btn{width:100%;padding:14px;border:0;border-radius:8px;font-weight:bold;font-size:16px;cursor:pointer}.btn-start{background:#0a8a3a;color:#fff}.btn-stop{background:#d32f2f;color:#fff}.btn-save{background:#1976d2;color:#fff;padding:12px}.inp{width:100%;padding:10px;border-radius:6px;border:1px solid #ccc;background:#fff;color:#111;margin:4px 0 10px}label{font-size:13px;color:#333}.tabs{position:fixed;bottom:0;left:0;right:0;display:flex;background:#fff;border-top:1px solid #ddd}.tabs button{flex:1;padding:14px;background:none;border:0;color:#888;font-weight:bold}.tabs button.on{color:#0a8a3a}.hidden{display:none}.histline{border-bottom:1px solid #eee;padding:6px 0;font-size:12px}.erro{color:#d32f2f;font-size:13px;font-weight:bold;background:#ffe5e5;border:1px solid #f5b5b5;border-radius:6px;padding:8px;margin-top:8px}
 </style></head><body>
 <div class="top"><b>ND-SCALPING</b> <span id="topConta"></span> <span id="topCorr" class="small"></span></div>
 <div id="tab-dash">
 <div class="card"><div class="small">Preco da corretora - Bybit</div><div class="big" id="precoTxt">--</div><div class="small">Saldo da conta - USDT Real Bybit (lido em tempo real, nao esta no codigo)</div><div class="big" id="saldoConta">--</div><div class="small">Em operacao</div><div class="big" id="saldoOp">--</div><div class="small">PnL vivo</div><div class="big" id="pnlVivo">--</div><div class="small">Lucro obtido na operacao</div><div class="big" id="lucroObtido">--</div><div id="erroBox"></div></div>
 <div class="card"><button id="mainBtn" class="btn btn-start" onclick="toggle()">INICIAR BOT</button></div>
-<div class="card"><b>ORDENS - SO 2 - NOME DENTRO DO QUADRO</b><div class="refbar" id="refbar">Ref: --</div><div class="grid"><div class="box short"><b>SHORT</b><div id="shorts"></div></div><div class="box long"><b>LONG</b><div id="longs"></div></div></div></div>
+<div class="card"><b>ORDENS - SO 2 - ERRO DO INICIAR VISIVEL</b><div class="refbar" id="refbar">Ref: --</div><div class="grid"><div class="box short"><b>SHORT</b><div id="shorts"></div></div><div class="box long"><b>LONG</b><div id="longs"></div></div></div></div>
 </div>
 <div id="tab-merc" class="hidden"><div class="card"><b>MERCADO - Bybit - Linhas das ordens</b><div id="merc"></div><canvas id="chart" width="340" height="180" style="width:100%;background:#fff;border:1px solid #eee;border-radius:8px"></canvas><div id="contagem" class="small"></div><div class="small">Linha verde = LONG, nome por cima (ou por baixo se estiver no topo) | Linha vermelha = SHORT, nome por baixo (ou por cima se estiver em baixo) | Linha preta = preco</div></div></div>
 <div id="tab-hist" class="hidden"><div class="card"><b>HISTORICO</b><div id="histResumo"></div><div id="hist"></div></div></div>
@@ -557,7 +559,7 @@ HTML = '''
 <label>SALDO DA OPERACAO (USDT) - PAPEL: cria para treino. REAL: limite max, usa o real da Bybit</label><input class="inp" id="f_saldo_op">
 <label>MARGEM POR ORDEM</label><input class="inp" id="f_margem">
 <label>ALAVANCAGEM</label><input class="inp" id="f_alav">
-<label>PASSO - vem dos Ajustes, nao do codigo. Usa 25 ou 30. Passo 15 da quase tudo para taxas.</label><input class="inp" id="f_passo" placeholder="Ex: 25">
+<label>PASSO - vem dos Ajustes, nao do codigo. Usa 35 para o teste REAL.</label><input class="inp" id="f_passo" placeholder="Ex: 35">
 <label>LUCRO POR OPERACAO</label><input class="inp" id="f_lucro">
 <button class="btn btn-save" onclick="salvar()">GUARDAR</button></div></div>
 <div class="tabs"><button onclick="tab('dash',this)" class="on">Dashboard</button><button onclick="tab('merc',this)">Mercado</button><button onclick="tab('hist',this)">Historico</button><button onclick="tab('aj',this)">Ajustes</button></div>
@@ -575,13 +577,13 @@ function drawChart(){
  (S.orders||[]).forEach(o=>{let y=Y(o.ref); ctx.beginPath(); ctx.moveTo(0,y); ctx.lineTo(c.width,y); ctx.strokeStyle=o.lado==='LONG'?'#0a8a3a':'#d32f2f'; ctx.lineWidth=1.5; ctx.setLineDash([6,4]); ctx.stroke(); ctx.setLineDash([]); ctx.fillStyle=o.lado==='LONG'?'#0a8a3a':'#d32f2f'; ctx.font='bold 11px Arial'; let txt=o.lado+' '+parseFloat(o.ref||0).toFixed(1)+(o.estacionado?' (ESTACIONADA)':''); let ty; if(o.lado==='LONG'){ ty = (y-5 < 11) ? y+13 : y-5; } else { ty = (y+13 > c.height-4) ? y-5 : y+13; } ctx.fillText(txt, 4, ty);});
 }
 function ordHtml(o){let est=o.estacionado?'<div class="estac">ESTACIONADA - a espera do preco voltar</div>':''; return '<div class="ord">'+o.lado+' - '+o.tipo+' '+(o.estacionado?'<b>(ESTACIONADA)</b>':'')+'<br>'+parseFloat(o.ref||0).toFixed(6)+' -> '+parseFloat(o.alvo||0).toFixed(6)+'<br>Lucro agora '+f6(o.pnl_liquido)+' - Bruto '+f6(o.pnl_bruto)+'<br>Falta '+parseFloat(o.falta_pts||0).toFixed(6)+' - '+(o.trava||'')+'<br>'+est+'</div>';}
-async function load(){let r=await fetch('/api/state');S=await r.json();document.getElementById('topConta').textContent=S.settings.conta;document.getElementById('topCorr').textContent='Bybit - '+S.settings.moeda+' - '+S.execucao;document.getElementById('precoTxt').textContent=parseFloat(S.price||0).toFixed(6);let st=document.getElementById('saldoConta');st.textContent=parseFloat(S.saldo_conta||0).toFixed(6);st.className='big '+(S.saldo_conta>=0?'green':'red');let so=document.getElementById('saldoOp');so.textContent=parseFloat(S.saldo_op||0).toFixed(6);so.className='big '+(S.saldo_op>=0?'green':'red');let pv=document.getElementById('pnlVivo');pv.textContent=f6(S.pnl_vivo);pv.className='big '+(S.pnl_vivo>=0?'green':'red');let lo=document.getElementById('lucroObtido');lo.textContent=f6(S.pnl_liquido_acum);lo.className='big '+(S.pnl_liquido_acum>=0?'green':'red');document.getElementById('erroBox').innerHTML=S.erro?'<div class="erro">'+S.erro+'</div>':'';document.getElementById('refbar').textContent='Ref: '+parseFloat(S.ref||0).toFixed(6)+' | Passo Ajustes: '+(S.settings.passo||0)+' | Nome dentro do quadro';document.getElementById('merc').innerHTML='Preco: '+parseFloat(S.price||0).toFixed(6)+' | Ref: '+parseFloat(S.ref||0).toFixed(6)+' | Fonte: '+S.fonte;document.getElementById('contagem').textContent=S.orders.length+' ordens - so 2';let sh=S.orders.filter(o=>o.lado==='SHORT').map(o=>ordHtml(o)).join('')||'-';let lo2=S.orders.filter(o=>o.lado==='LONG').map(o=>ordHtml(o)).join('')||'-';document.getElementById('shorts').innerHTML=sh;document.getElementById('longs').innerHTML=lo2;let btn=document.getElementById('mainBtn');btn.textContent=S.running?'PARAR ROBO':'INICIAR BOT';btn.className='btn '+(S.running?'btn-stop':'btn-start');
+async function load(){let r=await fetch('/api/state');S=await r.json();document.getElementById('topConta').textContent=S.settings.conta;document.getElementById('topCorr').textContent='Bybit - '+S.settings.moeda+' - '+S.execucao;document.getElementById('precoTxt').textContent=parseFloat(S.price||0).toFixed(6);let st=document.getElementById('saldoConta');st.textContent=parseFloat(S.saldo_conta||0).toFixed(6);st.className='big '+(S.saldo_conta>=0?'green':'red');let so=document.getElementById('saldoOp');so.textContent=parseFloat(S.saldo_op||0).toFixed(6);so.className='big '+(S.saldo_op>=0?'green':'red');let pv=document.getElementById('pnlVivo');pv.textContent=f6(S.pnl_vivo);pv.className='big '+(S.pnl_vivo>=0?'green':'red');let lo=document.getElementById('lucroObtido');lo.textContent=f6(S.pnl_liquido_acum);lo.className='big '+(S.pnl_liquido_acum>=0?'green':'red');document.getElementById('erroBox').innerHTML=S.erro?'<div class="erro">ERRO: '+S.erro+'</div>':'';document.getElementById('refbar').textContent='Ref: '+parseFloat(S.ref||0).toFixed(6)+' | Passo Ajustes: '+(S.settings.passo||0)+' | Erro do iniciar visivel';document.getElementById('merc').innerHTML='Preco: '+parseFloat(S.price||0).toFixed(6)+' | Ref: '+parseFloat(S.ref||0).toFixed(6)+' | Fonte: '+S.fonte;document.getElementById('contagem').textContent=S.orders.length+' ordens - so 2';let sh=S.orders.filter(o=>o.lado==='SHORT').map(o=>ordHtml(o)).join('')||'-';let lo2=S.orders.filter(o=>o.lado==='LONG').map(o=>ordHtml(o)).join('')||'-';document.getElementById('shorts').innerHTML=sh;document.getElementById('longs').innerHTML=lo2;let btn=document.getElementById('mainBtn');btn.textContent=S.running?'PARAR ROBO':'INICIAR BOT';btn.className='btn '+(S.running?'btn-stop':'btn-start');
  let longs=S.history.filter(x=>x.lado==='LONG'); let shorts=S.history.filter(x=>x.lado==='SHORT'); let sumL=longs.reduce((a,x)=>a+parseFloat(x.pnl_liquido||0),0); let sumS=shorts.reduce((a,x)=>a+parseFloat(x.pnl_liquido||0),0); let tot=sumL+sumS;
  document.getElementById('histResumo').innerHTML='<div class="small">Lucro Total</div><div class="big '+(tot>=0?'green':'red')+'">'+(tot>=0?'+':'')+tot.toFixed(6)+'</div><div style="font-size:13px">Long: '+(sumL>=0?'+':'')+sumL.toFixed(6)+'<br><b>'+longs.length+'</b></div><div style="font-size:13px">Short: '+(sumS>=0?'+':'')+sumS.toFixed(6)+'<br><b>'+shorts.length+'</b></div>';
  document.getElementById('hist').innerHTML=S.history.map(x=>'<div class="histline"><b>'+x.lado+'</b><br>'+parseFloat(x.entrada||0).toFixed(6)+' -> '+parseFloat(x.saida||0).toFixed(6)+'<br>'+(x.hora_abrir||'--')+' -> '+(x.hora_fechar||'--')+'<br>Lucro '+f6(x.pnl_liquido)+'</div>').join('');
  drawChart();
  if(!ajPreenchido){ajPreenchido=true;let sel=document.getElementById('f_moeda'); sel.innerHTML=MOEDAS.map(m=>'<option value="'+m+'">'+m+'</option>').join(''); document.getElementById('f_conta_tipo').value=S.settings.conta;document.getElementById('f_moeda').value=S.settings.moeda;document.getElementById('f_saldo_op').value=S.settings.saldo_op;document.getElementById('f_margem').value=S.settings.margem;document.getElementById('f_alav').value=S.settings.alav;document.getElementById('f_passo').value=S.settings.passo;document.getElementById('f_lucro').value=S.settings.lucro_op;}}
-async function toggle(){if(S.running){if(!confirm('PARAR = KILL: vai cancelar TODAS as limites e fechar TODAS as posicoes na Bybit. Confirmas?')) return; await fetch('/api/toggle',{method:'POST'});ajPreenchido=false;load();return} if(!S.settings.passo || S.settings.passo<=0){alert('Define PASSO nos Ajustes antes de iniciar. Ex: 25'); return} if(S.settings.conta==='REAL'){if(!confirm('ATENCAO: Vais operar com DINHEIRO REAL na Bybit. O bot vai LIMPAR e arrancar limpo. Confirmas?')) return} await fetch('/api/toggle',{method:'POST'});ajPreenchido=false;load()}
+async function toggle(){if(S.running){if(!confirm('PARAR = KILL: vai cancelar TODAS as limites e fechar TODAS as posicoes na Bybit. Confirmas?')) return; let r=await fetch('/api/toggle',{method:'POST'}); let d={}; try{d=await r.json();}catch(e){} if(!r.ok){alert('NAO PAROU: '+(d.erro||'erro')); } ajPreenchido=false;load();return} if(!S.settings.passo || S.settings.passo<=0){alert('Define PASSO nos Ajustes antes de iniciar. Ex: 35'); return} if(S.settings.conta==='REAL'){if(!confirm('ATENCAO: Vais operar com DINHEIRO REAL na Bybit. O bot vai LIMPAR e arrancar limpo. Confirmas?')) return} let r=await fetch('/api/toggle',{method:'POST'}); let d={}; try{d=await r.json();}catch(e){} if(!r.ok){alert('NAO INICIOU: '+(d.erro||'erro desconhecido')); } ajPreenchido=false;load()}
 async function salvar(){let b={conta:document.getElementById('f_conta_tipo').value,moeda:document.getElementById('f_moeda').value,saldo_op:parseFloat(document.getElementById('f_saldo_op').value),saldo_op_limite:parseFloat(document.getElementById('f_saldo_op').value),margem:parseFloat(document.getElementById('f_margem').value),alav:parseFloat(document.getElementById('f_alav').value),passo:parseFloat(document.getElementById('f_passo').value),lucro_op:parseFloat(document.getElementById('f_lucro').value)};await fetch('/api/settings',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(b)});alert('Guardado');ajPreenchido=false;load()}
 setInterval(load,1500);load();
 </script></body></html>
@@ -598,15 +600,23 @@ def api_state():
 def toggle():
     if not state["running"]:
         if get_passo() <= 0:
+            state["erro"] = "Define PASSO nos Ajustes"
+            save(state)
             return jsonify({"ok": False,"erro": "Define PASSO nos Ajustes"}), 400
         if state["settings"].get("conta") == "REAL":
             d, err = bybit_balance_real()
             if d is None:
-                return jsonify({"ok": False,"erro": "Sem leitura saldo Bybit"}), 400
+                state["erro"] = "Sem leitura saldo Bybit: " + str(err)
+                save(state)
+                return jsonify({"ok": False,"erro": "Sem leitura saldo Bybit: " + str(err)}), 400
             if d <= 0:
+                state["erro"] = "Saldo Bybit 0 - poe USDT no Unificado"
+                save(state)
                 return jsonify({"ok": False,"erro": "Saldo Bybit 0 - poe USDT no Unificado"}), 400
             if not bybit_leverage():
-                return jsonify({"ok": False,"erro": "Falha alavancagem"}), 400
+                state["erro"] = "Falha alavancagem - ve se a chave tem permissao de Trading e se o par esta em Hedge / One-way correto na Bybit"
+                save(state)
+                return jsonify({"ok": False,"erro": "Falha alavancagem - ve se a chave tem permissao de Trading e se o par esta em Hedge / One-way correto na Bybit"}), 400
             ok, msg = ex_limpeza()
             if not ok:
                 state["erro"] = msg
@@ -616,7 +626,10 @@ def toggle():
     if state["running"]:
         p, _ = bybit_price()
         if p <= 0:
-            return jsonify({"ok": False,"erro": "Sem preco Bybit"}), 400
+            state["running"] = False
+            state["erro"] = "Sem preco Bybit - nao iniciou"
+            save(state)
+            return jsonify({"ok": False,"erro": "Sem preco Bybit - nao iniciou"}), 400
         state["price"] = r6(p)
         state["ref"] = r6(p)
         state["last_follow"] = r6(p)
