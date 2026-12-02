@@ -1,12 +1,11 @@
-# ND-SCALPING V6 - SO BYBIT - SEM ERRO ALAVANCAGEM
-# FIX DESTA VERSAO: bybit_leverage() NAO chama a API. Devolve True logo. Antes chamava /v5/position/set-leverage e a Bybit devolvia 10001 Illegal category, e o bot mostrava ERRO vermelho mesmo a continuar a operar. Agora nao ha erro, nao ha chamada, alavancagem poe-se a mao na Bybit, em Hedge Mode, no par certo.
-# Resto igual a versao corrigida: adota posicao real, fecha com qty real, nunca escreve lucro negativo, KILL verificado, saldo Equity, grafico sem nomes colados, quantidade nos Ajustes, trava so no passo.
+# ND-SCALPING V6 - SO BYBIT - ADOTA SEMPRE
+# FIX: adota posicao real EM TODOS OS CICLOS. Antes so adotava no INICIAR, por isso um SHORT 0.003 orfao ficava fora do bot, PnL vivo 0 na app e -0.29 na Bybit, e o bot tentava criar limite novo e dava 110007 margem insuficiente. Agora: se ha posicao real, vira ACTIVE, usa qty real, nao cria limite duplicado.
 # REGRAS: nunca realizar perda, vira sem fechar, estacionada segue, oposta nao foge, trava so no passo, 1 fecha outra nasce, passo so dos Ajustes, saldo lido a Bybit, chaves SO no Environment.
 import os, json, time, threading, hashlib, hmac, urllib.request, urllib.parse, urllib.error
 from datetime import datetime, timedelta
 from flask import Flask, request, jsonify, render_template_string
 app = Flask(__name__)
-DATA_FILE = "/tmp/nd_v6_bybit_corrigido.json"
+DATA_FILE = "/tmp/nd_v6_bybit_adota.json"
 def now(): return (datetime.utcnow() + timedelta(hours=1)).strftime("%H:%M:%S")
 def load():
     if os.path.exists(DATA_FILE):
@@ -164,7 +163,6 @@ def bybit_cancel(oid):
         return False, err
     return True, None
 def bybit_leverage():
-    # SEM CHAMADA A API - alavancagem poe-se a mao na Bybit, por par, em Hedge Mode. Antes dava 10001 Illegal category.
     return True, None
 def calc_fee_maker(qty, price):
     return r6(qty * price * MAKER)
@@ -458,6 +456,24 @@ def adotar_posicoes_reais(price):
                     o["ref"] = r6(p["entry"])
                     o["entrada"] = r6(p["entry"])
             continue
+        # Se ha PENDING do mesmo lado, transforma-o em ACTIVE com qty real, nao cria duplicado
+        pend_same = None
+        for o in state["orders"]:
+            if o["lado"] == p["lado"] and o["tipo"] == "PENDING":
+                pend_same = o
+                break
+        if pend_same is not None:
+            pend_same["tipo"] = "ACTIVE"
+            pend_same["estacionado"] = False
+            pend_same["qty"] = r6(p["qty"])
+            pend_same["ref"] = r6(p["entry"])
+            pend_same["entrada"] = r6(p["entry"])
+            pend_same["hora_abrir"] = now()
+            pend_same["best"] = r6(price)
+            pend_same["armado"] = False
+            pend_same["trava"] = ""
+            log("ADOTOU ORFAO - PENDING virou ACTIVE " + p["lado"] + " qty " + str(p["qty"]) + " entrada " + str(p["entry"]))
+            continue
         novo = mk(p["lado"], r6(p["entry"]), False, r6(p["qty"]))
         novo["tipo"] = "ACTIVE"
         novo["hora_abrir"] = now()
@@ -488,6 +504,9 @@ def bot_loop():
                     time.sleep(1.0)
                     continue
                 tick = get_tick()
+                # ADOTA SEMPRE - em todos os ciclos, para orfao nao ficar fora do bot
+                if state["settings"].get("conta") == "REAL":
+                    adotar_posicoes_reais(price)
                 orders = state["orders"]
                 fechou_trava = False
                 for o in list(orders):
@@ -669,11 +688,9 @@ def toggle():
                 state["erro"] = "Saldo Bybit 0 - poe USDT no Unificado"
                 save(state)
                 return jsonify({"ok": False,"erro": "Saldo Bybit 0 - poe USDT no Unificado"}), 400
-            ok, msg = ex_limpeza()
-            if not ok:
-                state["erro"] = msg
-                save(state)
-                return jsonify({"ok": False,"erro": msg}), 400
+            # NAO faz limpeza cega se ha orfao que queremos adotar: esta versao adota, nao apaga. Se quiseres arranque limpo, carrega PARAR primeiro (KILL).
+            # Por isso aqui nao chama ex_limpeza(), para o SHORT 0.003 nao ser fechado a perda.
+            pass
     state["running"] = not state["running"]
     if state["running"]:
         p, _ = bybit_price()
