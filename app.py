@@ -1,7 +1,6 @@
-# ND-SCALPING V6 - SO BYBIT - CORRIGE INDENTACAO LINHA 29
-# O erro do print era: IndentationError expected an indented block after function definition on line 29
-# Causa: ao copiar, a linha a seguir a "def now():" perdeu os espacos. Nesta versao now() esta numa SO linha, nao precisa de indentacao.
-# Resto igual a versao corrigida: adota posicao real, fecha com qty real, nunca escreve lucro negativo, KILL verificado, saldo Equity, grafico sem nomes colados, quantidade nos Ajustes.
+# ND-SCALPING V6 - SO BYBIT - SEM ERRO ALAVANCAGEM
+# FIX DESTA VERSAO: bybit_leverage() NAO chama a API. Devolve True logo. Antes chamava /v5/position/set-leverage e a Bybit devolvia 10001 Illegal category, e o bot mostrava ERRO vermelho mesmo a continuar a operar. Agora nao ha erro, nao ha chamada, alavancagem poe-se a mao na Bybit, em Hedge Mode, no par certo.
+# Resto igual a versao corrigida: adota posicao real, fecha com qty real, nunca escreve lucro negativo, KILL verificado, saldo Equity, grafico sem nomes colados, quantidade nos Ajustes, trava so no passo.
 # REGRAS: nunca realizar perda, vira sem fechar, estacionada segue, oposta nao foge, trava so no passo, 1 fecha outra nasce, passo so dos Ajustes, saldo lido a Bybit, chaves SO no Environment.
 import os, json, time, threading, hashlib, hmac, urllib.request, urllib.parse, urllib.error
 from datetime import datetime, timedelta
@@ -165,12 +164,7 @@ def bybit_cancel(oid):
         return False, err
     return True, None
 def bybit_leverage():
-    sym = PAR.get(state["settings"].get("moeda", "BTC"), "BTCUSDT")
-    alav = str(int(float(state["settings"].get("alav") or 100)))
-    d, err = bybit_signed("POST", "/v5/position/set-leverage", {"category": "linear","symbol": sym,"buyLeverage": alav,"sellLeverage": alav})
-    if err:
-        log("LEVERAGE AVISO (nao bloqueia): " + err)
-        return False, err
+    # SEM CHAMADA A API - alavancagem poe-se a mao na Bybit, por par, em Hedge Mode. Antes dava 10001 Illegal category.
     return True, None
 def calc_fee_maker(qty, price):
     return r6(qty * price * MAKER)
@@ -632,7 +626,7 @@ HTML = '''
 <label>MOEDA - 25</label><select class="inp" id="f_moeda"></select>
 <label>SALDO DA OPERACAO (USDT)</label><input class="inp" id="f_saldo_op">
 <label>MARGEM POR ORDEM</label><input class="inp" id="f_margem">
-<label>ALAVANCAGEM - BTC 50x, XRP 5x</label><input class="inp" id="f_alav">
+<label>ALAVANCAGEM - so informativa, poe a mao na Bybit. BTC 50x, XRP 5x</label><input class="inp" id="f_alav">
 <label>PASSO - BTC 35 | XRP 0.0020</label><input class="inp" id="f_passo">
 <label>QUANTIDADE POR ORDEM - BTC 0.001 | XRP 1</label><input class="inp" id="f_qty">
 <label>LUCRO POR OPERACAO</label><input class="inp" id="f_lucro">
@@ -675,10 +669,6 @@ def toggle():
                 state["erro"] = "Saldo Bybit 0 - poe USDT no Unificado"
                 save(state)
                 return jsonify({"ok": False,"erro": "Saldo Bybit 0 - poe USDT no Unificado"}), 400
-            ok_lev, err_lev = bybit_leverage()
-            if not ok_lev:
-                state["erro"] = "Aviso alavancagem (continua a operar): " + str(err_lev) + " - Poe alavancagem a mao na Bybit, no par certo, em Hedge Mode"
-                log("ALAVANCAGEM AVISO, CONTINUA: " + str(err_lev))
             ok, msg = ex_limpeza()
             if not ok:
                 state["erro"] = msg
@@ -709,8 +699,7 @@ def toggle():
         state["pnl_liquido_acum"] = 0.0
         state["pnl_bruto_acum"] = 0.0
         state["taxas_acum"] = 0.0
-        if not str(state.get("erro", "")).startswith("Aviso alavancagem"):
-            state["erro"] = ""
+        state["erro"] = ""
         state["price_hist"] = [r6(p)]
         state["orders"] = build_2(state["ref"])
         state["history"] = []
