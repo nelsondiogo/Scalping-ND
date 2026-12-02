@@ -1,25 +1,29 @@
-# ND-SCALPING V6 - SO BYBIT - VIRA SEM FECHAR + ESTACIONADA SEGUE + ALAVANCAGEM NAO BLOQUEIA
-# CORRECAO DESTA VERSAO (1, so no arranque, nada muda no dinheiro):
-# PROBLEMA: carregar INICIAR no REAL dava "Falha alavancagem" e nao arrancava nada, mesmo com saldo 5.090105 certo. A Bybit recusava o pedido de alavancagem (chave sem permissao de Trade em Derivativos, ou par em One-way em vez de Hedge), e o bot travava tudo.
-# CORRECAO: alavancagem JA NAO BLOQUEIA o arranque. O bot tenta pedir 100x, se a Bybit recusar, guarda um AVISO em state["erro"], mas CONTINUA, limpa e cria as 2 ordens. O utilizador poe 100x a mao na Bybit, uma vez, em Hedge Mode, e o bot nao precisa de pedir outra vez. Se a chave nao tiver permissao de Trade, a criacao da ordem e que vai mostrar o erro real, nao a alavancagem.
-# PASSOS NA BYBIT ANTES DE LIGAR: 1) API: Ler + Negociar + Derivativos ligados. 2) BTCUSDT Perpetuo -> Modo de Posicao -> Hedge Mode. 3) Alavancagem 100x a mao, uma vez.
+# ND-SCALPING V6 - SO BYBIT - SEM FANTASMA + TRAVA SO NO PASSO
+# ALTERACAO DESTA VERSAO (sem mudar dinheiro, visual, nem regras base):
+# 1. ACTIVE SO DEPOIS DE CONFIRMAR ENCHIMENTO: preco tocar ja nao marca ACTIVE. O bot vai a Bybit ver se ha posicao aberta desse lado. Sem posicao confirmada, continua PENDING. Acaba ACTIVE fantasma.
+# 2. ANTES DE FECHAR, CONFIRMAR POSICAO: se Bybit diz posicao zero, NAO manda fechar com reduce-only (era o erro 110017). Limpa a ACTIVE fantasma, volta a PENDING no mesmo preco, escreve "Posicao zero na Bybit - fantasma limpo". Nao conta lucro, nao conta perda.
+# 3. ANTES DE CRIAR 2a ORDEM, MARGEM: se Bybit diz ab not enough (110007), nao tenta a forca. Fica com 1 ordem, mostra "Margem insuficiente para 2a ordem - verifica alavancagem do BTCUSDT na Bybit", tenta outra vez no ciclo seguinte.
+# 4. TRAVA SO ARMA NO PASSO: antes armava quando liquido > 0, por isso fechou com 13 pontos e +0.001183. Agora so arma quando movimento >= PASSO dos Ajustes (ex: 35). Ai bruto 0.035000, liquido cerca 0.023118, e so depois 1 tick de recuo fecha.
+# 5. GRAFICO E DASHBOARD MESMA LISTA: grafico desenha da mesma lista de ordens do Dashboard, sem ordem velha.
+# 6. EM OPERACAO LIMPO NO ARRANQUE: em REAL comeca em min(saldo real, limite dos Ajustes). Com limite 5, comeca a 5.
 # REGRAS QUE FICAM:
-# 1. NUNCA REALIZAR PERDA: a unica forma de fechar e a trava com lucro liquido > 0.
-# 2. VIRA SEM FECHAR: 1 ACTIVE a perder + preco toca na PENDING oposta -> TROCA sem fechar. ACTIVE fica ESTACIONADA como PENDING no mesmo preco, sem ir para o Historico, sem pagar taxa de fecho. Oposta ATIVA. Continua 1 ACTIVE + 1 PENDING. Nunca 2 ACTIVE.
+# 1. NUNCA REALIZAR PERDA: unica forma de fechar e trava com lucro liquido > 0, depois de armada no passo.
+# 2. VIRA SEM FECHAR: 1 ACTIVE a perder + preco toca na PENDING oposta -> TROCA sem fechar. ACTIVE fica ESTACIONADA como PENDING no mesmo preco, sem Historico, sem taxa de fecho. Oposta ATIVA (so depois de confirmar posicao). Continua 1 ACTIVE + 1 PENDING. Nunca 2 ACTIVE.
 # 3. SE O PRECO VOLTAR, TROCA OUTRA VEZ, SEM FECHAR.
-# 4. ESTACIONADA SEGUE: toda PENDING, estacionada ou nao, se distancia > passo, aproxima para preco +/- passo. Quando a estacionada segue uma vez, vira PENDING normal. A perda velha nao vira real, fica esquecida.
-# 5. OPOSTA NAO FOGE: se distancia <= passo, NAO MEXER (para, fica a espera). Avalia a cada 5 pontos.
-# 6. SEM RECUO: ACTIVE que armou (liquido > 0 depois das 2 taxas maker 0.0001) fecha no instante em que recuar 1 tick (BTC 0.1) do melhor. Trava armada nao desarma. Esta e a UNICA forma de fechar.
+# 4. ESTACIONADA SEGUE: toda PENDING, estacionada ou nao, se distancia > passo, aproxima para preco +/- passo. Quando segue uma vez, vira PENDING normal.
+# 5. OPOSTA NAO FOGE: se distancia <= passo, NAO MEXER. Avalia a cada 5 pontos.
+# 6. SEM RECUO: ACTIVE armada no passo fecha no instante em que recuar 1 tick (BTC 0.1) do melhor. Trava armada nao desarma. Esta e a UNICA forma de fechar.
 # 7. 1 FECHA, OUTRA NASCE: fechou pela trava, nasce outra do mesmo lado a preco +/- passo. Sempre 2 ordens.
 # 8. PASSO NAO ESTA NO CODIGO: passo vem SO dos Ajustes. Se passo = 0, bot nao arranca.
 # 9. PENDENTE NAO PAGA TAXA: cancelar e recolocar LIMIT e gratis. Taxa so quando enche. Por ordem: 2 taxas maker 0.0001 = cerca de 0.012 USDT para 0.001 BTC a 60000.
 # 10. SALDO NAO ESTA NO CODIGO: lido em tempo real a Bybit a cada 10 seg. Chaves SO no Environment do Render. PAPEL mostra real mas opera com simulado. REAL usa real limitado ao Ajuste.
-# 11. PASSO 35: com 0.001 BTC, taxa ida e volta = 0.011882 USDT. Passo 35 da bruto 0.035000, liquido 0.023118. Usa 35 nos Ajustes para o teste REAL.
+# 11. ALAVANCAGEM NAO BLOQUEIA: tenta pedir, se falhar guarda aviso e CONTINUA. Utilizador poe alavancagem a mao na Bybit, em Hedge Mode, no par BTCUSDT (cada par tem a sua alavancagem, ver BTCUSDT e nao USDCUSDT).
+# 12. PASSO 35: com 0.001 BTC, taxa ida e volta = 0.011882 USDT. Passo 35 da bruto 0.035000, liquido 0.023118. Usa 35 nos Ajustes para o teste REAL.
 import os, json, time, threading, hashlib, hmac, urllib.request, urllib.parse, urllib.error
 from datetime import datetime, timedelta
 from flask import Flask, request, jsonify, render_template_string
 app = Flask(__name__)
-DATA_FILE = "/tmp/nd_v6_bybit_alav_nao_bloqueia.json"
+DATA_FILE = "/tmp/nd_v6_bybit_sem_fantasma.json"
 def now():
     return (datetime.utcnow() + timedelta(hours=1)).strftime("%H:%M:%S")
 def load():
@@ -143,6 +147,17 @@ def bybit_positions():
         except Exception:
             pass
     return out, None
+def bybit_has_position(lado):
+    # Confirma na Bybit se ha posicao aberta desse lado. Sem isto, nao marca ACTIVE.
+    if state["settings"].get("conta") != "REAL":
+        return True
+    pos, err = bybit_positions()
+    if err:
+        return False
+    for p in pos or []:
+        if p["lado"] == lado and p["qty"] > 0:
+            return True
+    return False
 def bybit_pending():
     sym = PAR.get(state["settings"].get("moeda", "BTC"), "BTCUSDT")
     d, err = bybit_signed("GET", "/v5/order/realtime", {"category": "linear","symbol": sym,"openOnly": 0})
@@ -164,14 +179,12 @@ def bybit_cancel(oid):
         return False, err
     return True, None
 def bybit_leverage():
-    # NAO BLOQUEIA: tenta pedir, se falhar devolve False mas quem chama CONTINUA. O utilizador poe 100x a mao na Bybit, em Hedge Mode.
     sym = PAR.get(state["settings"].get("moeda", "BTC"), "BTCUSDT")
     alav = str(int(float(state["settings"].get("alav") or 100)))
-    for side in ["Buy", "Sell"]:
-        d, err = bybit_signed("POST", "/v5/position/set-leverage", {"category": "linear","symbol": sym,"buyLeverage": alav,"sellLeverage": alav})
-        if err:
-            log("LEVERAGE AVISO (nao bloqueia): " + err)
-            return False, err
+    d, err = bybit_signed("POST", "/v5/position/set-leverage", {"category": "linear","symbol": sym,"buyLeverage": alav,"sellLeverage": alav})
+    if err:
+        log("LEVERAGE AVISO (nao bloqueia): " + err)
+        return False, err
     return True, None
 def qty_para(price):
     return MINQ.get(state["settings"].get("moeda", "BTC"), 0.001)
@@ -190,7 +203,8 @@ def sync_saldo():
         else:
             state["saldo_op"] = r6(state.get("saldo_op_simulado", 0.0))
         state["execucao"] = "PAPEL - Treino com Bybit Real" if state["settings"].get("conta") == "PAPEL" else "Bybit REAL"
-        state["erro"] = ""
+        if not str(state.get("erro", "")).startswith("Aviso") and not str(state.get("erro", "")).startswith("Margem") and not str(state.get("erro", "")).startswith("Posicao zero"):
+            state["erro"] = ""
         return True
     else:
         state["erro"] = err or ""
@@ -237,6 +251,8 @@ def ex_place_limit(lado, ref):
     payload = {"category": "linear","symbol": sym,"side": "Buy" if lado == "LONG" else "Sell","orderType": "Limit","qty": str(qty_para(ref)),"price": str(px),"timeInForce": "GTC","positionIdx": 1 if lado == "LONG" else 2}
     d, err = bybit_signed("POST", "/v5/order/create", None, payload)
     if err:
+        if "110007" in err or "ab not enough" in err.lower():
+            return None, "Margem insuficiente para 2a ordem - verifica alavancagem do BTCUSDT na Bybit (cada par tem a sua, nao e a do USDCUSDT): " + err
         if "positionIdx" in err or "110025" in err:
             p2 = dict(payload)
             p2["positionIdx"] = 0
@@ -247,6 +263,10 @@ def ex_place_limit(lado, ref):
         return None, err
     return d["result"].get("orderId", ""), None
 def ex_close_limit(o, price):
+    # NUNCA manda fechar se nao ha posicao na Bybit. Devolve erro especial que o bot trata como fantasma.
+    if state["settings"].get("conta") == "REAL":
+        if not bybit_has_position(o["lado"]):
+            return None, "POSICAO_ZERO"
     sym = PAR.get(state["settings"].get("moeda", "BTC"), "BTCUSDT")
     moeda = state["settings"].get("moeda", "BTC")
     tick = TICK.get(moeda, 0.1)
@@ -261,6 +281,8 @@ def ex_close_limit(o, price):
     d, err = bybit_signed("POST", "/v5/order/create", None, payload)
     if not err:
         return d["result"].get("orderId", ""), None
+    if "110017" in str(err) or "position is zero" in str(err).lower():
+        return None, "POSICAO_ZERO"
     if "positionIdx" in str(err):
         p2 = dict(payload)
         p2["positionIdx"] = 0
@@ -320,6 +342,10 @@ def close_order(o, exit_price):
     qty = qty_para(o["ref"])
     if state["settings"].get("conta") == "REAL":
         oid, err = ex_close_limit(o, price)
+        if err == "POSICAO_ZERO":
+            log("FANTASMA LIMPO " + o["lado"] + " - posicao zero na Bybit, volta a PENDING sem lucro nem perda")
+            state["erro"] = "Posicao zero na Bybit - fantasma limpo, volta a PENDING"
+            return "FANTASMA"
         if err:
             state["erro"] = "Falha fechar: " + err
             log("CLOSE FAIL " + err)
@@ -395,6 +421,9 @@ def reposicionar_pendente(q, novo_ref, motivo):
         oid2, err2 = ex_place_limit(q["lado"], q["ref"])
         if not err2:
             q["ordId"] = oid2
+        elif "Margem insuficiente" in str(err2):
+            state["erro"] = str(err2)
+            q["ordId"] = None
     log("SEGUE PARA TRAS - " + q["lado"] + " nova " + str(q["ref"]) + " - " + motivo)
 def estacionar(o):
     o["tipo"] = "PENDING"
@@ -406,6 +435,16 @@ def estacionar(o):
     o["pnl_liquido"] = 0.0
     log("ESTACIONOU " + o["lado"] + " em " + str(o["ref"]) + " - SEM FECHAR, SEM PERDA REAL")
 def ativar(o, price):
+    # Em REAL, so ativa se a Bybit confirmar posicao. Em PAPEL, ativa pelo toque.
+    if state["settings"].get("conta") == "REAL":
+        if not bybit_has_position(o["lado"]):
+            log("TOQUE SEM POSICAO " + o["lado"] + " - continua PENDING, espera enchimento na Bybit")
+            return False
+        pos, _ = bybit_positions()
+        for p in pos or []:
+            if p["lado"] == o["lado"]:
+                o["ref"] = r6(p["entry"])
+                o["entrada"] = r6(p["entry"])
     o["tipo"] = "ACTIVE"
     o["estacionado"] = False
     o["hora_abrir"] = now()
@@ -417,7 +456,8 @@ def ativar(o, price):
     o["pnl_liquido"] = 0.0
     o["armado"] = False
     o["trava"] = ""
-    log("ATIVOU " + o["lado"] + " a " + str(o["ref"]))
+    log("ATIVOU " + o["lado"] + " a " + str(o["ref"]) + " - posicao confirmada na Bybit")
+    return True
 def bot_loop():
     while True:
         try:
@@ -457,11 +497,12 @@ def bot_loop():
                     o["fee_fechar"] = r6(fee_fechar)
                     o["pnl_liquido"] = r6(o["pnl_bruto"] - fee_abrir - fee_fechar)
                     o["falta_pts"] = r6(max(0, passo - mov))
-                    if o["pnl_liquido"] > 0 and not o.get("armado"):
+                    # TRAVA SO ARMA NO PASSO: mov >= passo E liquido > 0. Antes armava com liquido > 0 e fechava com 13 pontos.
+                    if o["pnl_liquido"] > 0 and mov >= passo and not o.get("armado"):
                         o["armado"] = True
                         o["best"] = r6(price)
-                        o["trava"] = "ARMADA - Sem recuo, 1 tick fecha"
-                        log("TRAVA ARMADA SEM RECUO " + o["lado"] + " liquido " + str(o["pnl_liquido"]))
+                        o["trava"] = "ARMADA NO PASSO - Sem recuo, 1 tick fecha"
+                        log("TRAVA ARMADA NO PASSO " + o["lado"] + " mov " + str(r6(mov)) + " liquido " + str(o["pnl_liquido"]))
                     if o.get("armado"):
                         if o["lado"] == "LONG":
                             if o.get("best") is None or price > o["best"]:
@@ -473,11 +514,21 @@ def bot_loop():
                             recuo = r6(o["best"] - price)
                         else:
                             recuo = r6(price - o["best"])
-                        o["trava"] = "ARMADA Sem recuo - recuo " + str(r6(recuo)) + " / 1 tick " + str(tick)
+                        o["trava"] = "ARMADA NO PASSO Sem recuo - recuo " + str(r6(recuo)) + " / 1 tick " + str(tick)
                         if recuo >= tick and o["pnl_liquido"] > 0:
                             lado_f = o["lado"]
                             res = close_order(o, price)
-                            if res not in (None, "AGUARDAR"):
+                            if res == "FANTASMA":
+                                try:
+                                    orders.remove(o)
+                                except Exception:
+                                    pass
+                                # Volta a PENDING no mesmo preco, sem contar lucro nem perda
+                                nova_f = mk(lado_f, r6(o["ref"]))
+                                if len(orders) < 2:
+                                    orders.append(nova_f)
+                                fechou_trava = True
+                            elif res not in (None, "AGUARDAR"):
                                 try:
                                     orders.remove(o)
                                 except Exception:
@@ -499,20 +550,28 @@ def bot_loop():
                         pen = pendings[0]
                         tocou_oposta = (pen["lado"] == "LONG" and price >= pen["ref"]) or (pen["lado"] == "SHORT" and price <= pen["ref"])
                         if tocou_oposta:
-                            lado_act = act["lado"]
-                            lado_pen = pen["lado"]
-                            log("VIRA SEM FECHAR - preco " + str(price) + " tocou " + lado_pen + " em " + str(pen["ref"]) + ", estaciona " + lado_act + " SEM PERDA REAL")
-                            estacionar(act)
-                            ativar(pen, price)
-                            state["last_follow"] = r6(price)
-                            save(state)
+                            # So vira se a oposta tiver posicao confirmada na Bybit (REAL). Em PAPEL, vira pelo toque.
+                            pode_virar = True
+                            if state["settings"].get("conta") == "REAL":
+                                pode_virar = bybit_has_position(pen["lado"])
+                            if pode_virar:
+                                lado_act = act["lado"]
+                                lado_pen = pen["lado"]
+                                log("VIRA SEM FECHAR - preco " + str(price) + " tocou " + lado_pen + " em " + str(pen["ref"]) + ", estaciona " + lado_act + " SEM PERDA REAL")
+                                estacionar(act)
+                                ativar(pen, price)
+                                state["last_follow"] = r6(price)
+                                save(state)
+                            else:
+                                log("VIRA ADIADA - oposta tocou mas sem posicao confirmada na Bybit, espera enchimento")
                 if not any(o["tipo"] == "ACTIVE" for o in orders):
                     for o in list(orders):
                         if o["tipo"] == "PENDING":
                             toca = (o["lado"] == "LONG" and price >= o["ref"]) or (o["lado"] == "SHORT" and price <= o["ref"])
                             if toca:
-                                ativar(o, price)
-                                break
+                                ativou = ativar(o, price)
+                                if ativou:
+                                    break
                 for o in orders:
                     if o["tipo"] == "PENDING":
                         passou = (o["lado"] == "LONG" and price >= o["ref"]) or (o["lado"] == "SHORT" and price <= o["ref"])
@@ -550,17 +609,17 @@ HTML = '''
 <div id="tab-dash">
 <div class="card"><div class="small">Preco da corretora - Bybit</div><div class="big" id="precoTxt">--</div><div class="small">Saldo da conta - USDT Real Bybit (lido em tempo real, nao esta no codigo)</div><div class="big" id="saldoConta">--</div><div class="small">Em operacao</div><div class="big" id="saldoOp">--</div><div class="small">PnL vivo</div><div class="big" id="pnlVivo">--</div><div class="small">Lucro obtido na operacao</div><div class="big" id="lucroObtido">--</div><div id="erroBox"></div></div>
 <div class="card"><button id="mainBtn" class="btn btn-start" onclick="toggle()">INICIAR BOT</button></div>
-<div class="card"><b>ORDENS - SO 2 - ALAVANCAGEM NAO BLOQUEIA</b><div class="refbar" id="refbar">Ref: --</div><div class="grid"><div class="box short"><b>SHORT</b><div id="shorts"></div></div><div class="box long"><b>LONG</b><div id="longs"></div></div></div></div>
+<div class="card"><b>ORDENS - SO 2 - SEM FANTASMA - TRAVA SO NO PASSO</b><div class="refbar" id="refbar">Ref: --</div><div class="grid"><div class="box short"><b>SHORT</b><div id="shorts"></div></div><div class="box long"><b>LONG</b><div id="longs"></div></div></div></div>
 </div>
-<div id="tab-merc" class="hidden"><div class="card"><b>MERCADO - Bybit - Linhas das ordens</b><div id="merc"></div><canvas id="chart" width="340" height="180" style="width:100%;background:#fff;border:1px solid #eee;border-radius:8px"></canvas><div id="contagem" class="small"></div><div class="small">Linha verde = LONG, nome por cima (ou por baixo se estiver no topo) | Linha vermelha = SHORT, nome por baixo (ou por cima se estiver em baixo) | Linha preta = preco</div></div></div>
+<div id="tab-merc" class="hidden"><div class="card"><b>MERCADO - Bybit - Linhas das ordens</b><div id="merc"></div><canvas id="chart" width="340" height="180" style="width:100%;background:#fff;border:1px solid #eee;border-radius:8px"></canvas><div id="contagem" class="small"></div><div class="small">Linha verde = LONG, nome por cima (ou por baixo se estiver no topo) | Linha vermelha = SHORT, nome por baixo (ou por cima se estiver em baixo) | Linha preta = preco | Grafico usa a mesma lista do Dashboard</div></div></div>
 <div id="tab-hist" class="hidden"><div class="card"><b>HISTORICO</b><div id="histResumo"></div><div id="hist"></div></div></div>
 <div id="tab-aj" class="hidden"><div class="card"><b>AJUSTES</b>
 <label>CONTA</label><select class="inp" id="f_conta_tipo"><option value="PAPEL">PAPEL - Treino com Bybit Real</option><option value="REAL">REAL - Bybit</option></select>
 <label>MOEDA - 25</label><select class="inp" id="f_moeda"></select>
 <label>SALDO DA OPERACAO (USDT) - PAPEL: cria para treino. REAL: limite max, usa o real da Bybit</label><input class="inp" id="f_saldo_op">
 <label>MARGEM POR ORDEM</label><input class="inp" id="f_margem">
-<label>ALAVANCAGEM</label><input class="inp" id="f_alav">
-<label>PASSO - vem dos Ajustes, nao do codigo. Usa 35 para o teste REAL.</label><input class="inp" id="f_passo" placeholder="Ex: 35">
+<label>ALAVANCAGEM - confirma no BTCUSDT na Bybit, cada par tem a sua</label><input class="inp" id="f_alav">
+<label>PASSO - vem dos Ajustes, nao do codigo. Usa 35 para o teste REAL. Trava so arma no passo.</label><input class="inp" id="f_passo" placeholder="Ex: 35">
 <label>LUCRO POR OPERACAO</label><input class="inp" id="f_lucro">
 <button class="btn btn-save" onclick="salvar()">GUARDAR</button></div></div>
 <div class="tabs"><button onclick="tab('dash',this)" class="on">Dashboard</button><button onclick="tab('merc',this)">Mercado</button><button onclick="tab('hist',this)">Historico</button><button onclick="tab('aj',this)">Ajustes</button></div>
@@ -578,7 +637,7 @@ function drawChart(){
  (S.orders||[]).forEach(o=>{let y=Y(o.ref); ctx.beginPath(); ctx.moveTo(0,y); ctx.lineTo(c.width,y); ctx.strokeStyle=o.lado==='LONG'?'#0a8a3a':'#d32f2f'; ctx.lineWidth=1.5; ctx.setLineDash([6,4]); ctx.stroke(); ctx.setLineDash([]); ctx.fillStyle=o.lado==='LONG'?'#0a8a3a':'#d32f2f'; ctx.font='bold 11px Arial'; let txt=o.lado+' '+parseFloat(o.ref||0).toFixed(1)+(o.estacionado?' (ESTACIONADA)':''); let ty; if(o.lado==='LONG'){ ty = (y-5 < 11) ? y+13 : y-5; } else { ty = (y+13 > c.height-4) ? y-5 : y+13; } ctx.fillText(txt, 4, ty);});
 }
 function ordHtml(o){let est=o.estacionado?'<div class="estac">ESTACIONADA - a espera do preco voltar</div>':''; return '<div class="ord">'+o.lado+' - '+o.tipo+' '+(o.estacionado?'<b>(ESTACIONADA)</b>':'')+'<br>'+parseFloat(o.ref||0).toFixed(6)+' -> '+parseFloat(o.alvo||0).toFixed(6)+'<br>Lucro agora '+f6(o.pnl_liquido)+' - Bruto '+f6(o.pnl_bruto)+'<br>Falta '+parseFloat(o.falta_pts||0).toFixed(6)+' - '+(o.trava||'')+'<br>'+est+'</div>';}
-async function load(){let r=await fetch('/api/state');S=await r.json();document.getElementById('topConta').textContent=S.settings.conta;document.getElementById('topCorr').textContent='Bybit - '+S.settings.moeda+' - '+S.execucao;document.getElementById('precoTxt').textContent=parseFloat(S.price||0).toFixed(6);let st=document.getElementById('saldoConta');st.textContent=parseFloat(S.saldo_conta||0).toFixed(6);st.className='big '+(S.saldo_conta>=0?'green':'red');let so=document.getElementById('saldoOp');so.textContent=parseFloat(S.saldo_op||0).toFixed(6);so.className='big '+(S.saldo_op>=0?'green':'red');let pv=document.getElementById('pnlVivo');pv.textContent=f6(S.pnl_vivo);pv.className='big '+(S.pnl_vivo>=0?'green':'red');let lo=document.getElementById('lucroObtido');lo.textContent=f6(S.pnl_liquido_acum);lo.className='big '+(S.pnl_liquido_acum>=0?'green':'red');document.getElementById('erroBox').innerHTML=S.erro?'<div class="erro">ERRO: '+S.erro+'</div>':'';document.getElementById('refbar').textContent='Ref: '+parseFloat(S.ref||0).toFixed(6)+' | Passo Ajustes: '+(S.settings.passo||0)+' | Alavancagem nao bloqueia';document.getElementById('merc').innerHTML='Preco: '+parseFloat(S.price||0).toFixed(6)+' | Ref: '+parseFloat(S.ref||0).toFixed(6)+' | Fonte: '+S.fonte;document.getElementById('contagem').textContent=S.orders.length+' ordens - so 2';let sh=S.orders.filter(o=>o.lado==='SHORT').map(o=>ordHtml(o)).join('')||'-';let lo2=S.orders.filter(o=>o.lado==='LONG').map(o=>ordHtml(o)).join('')||'-';document.getElementById('shorts').innerHTML=sh;document.getElementById('longs').innerHTML=lo2;let btn=document.getElementById('mainBtn');btn.textContent=S.running?'PARAR ROBO':'INICIAR BOT';btn.className='btn '+(S.running?'btn-stop':'btn-start');
+async function load(){let r=await fetch('/api/state');S=await r.json();document.getElementById('topConta').textContent=S.settings.conta;document.getElementById('topCorr').textContent='Bybit - '+S.settings.moeda+' - '+S.execucao;document.getElementById('precoTxt').textContent=parseFloat(S.price||0).toFixed(6);let st=document.getElementById('saldoConta');st.textContent=parseFloat(S.saldo_conta||0).toFixed(6);st.className='big '+(S.saldo_conta>=0?'green':'red');let so=document.getElementById('saldoOp');so.textContent=parseFloat(S.saldo_op||0).toFixed(6);so.className='big '+(S.saldo_op>=0?'green':'red');let pv=document.getElementById('pnlVivo');pv.textContent=f6(S.pnl_vivo);pv.className='big '+(S.pnl_vivo>=0?'green':'red');let lo=document.getElementById('lucroObtido');lo.textContent=f6(S.pnl_liquido_acum);lo.className='big '+(S.pnl_liquido_acum>=0?'green':'red');document.getElementById('erroBox').innerHTML=S.erro?'<div class="erro">ERRO: '+S.erro+'</div>':'';document.getElementById('refbar').textContent='Ref: '+parseFloat(S.ref||0).toFixed(6)+' | Passo Ajustes: '+(S.settings.passo||0)+' | Trava so arma no passo | Sem fantasma';document.getElementById('merc').innerHTML='Preco: '+parseFloat(S.price||0).toFixed(6)+' | Ref: '+parseFloat(S.ref||0).toFixed(6)+' | Fonte: '+S.fonte;document.getElementById('contagem').textContent=S.orders.length+' ordens - so 2';let sh=S.orders.filter(o=>o.lado==='SHORT').map(o=>ordHtml(o)).join('')||'-';let lo2=S.orders.filter(o=>o.lado==='LONG').map(o=>ordHtml(o)).join('')||'-';document.getElementById('shorts').innerHTML=sh;document.getElementById('longs').innerHTML=lo2;let btn=document.getElementById('mainBtn');btn.textContent=S.running?'PARAR ROBO':'INICIAR BOT';btn.className='btn '+(S.running?'btn-stop':'btn-start');
  let longs=S.history.filter(x=>x.lado==='LONG'); let shorts=S.history.filter(x=>x.lado==='SHORT'); let sumL=longs.reduce((a,x)=>a+parseFloat(x.pnl_liquido||0),0); let sumS=shorts.reduce((a,x)=>a+parseFloat(x.pnl_liquido||0),0); let tot=sumL+sumS;
  document.getElementById('histResumo').innerHTML='<div class="small">Lucro Total</div><div class="big '+(tot>=0?'green':'red')+'">'+(tot>=0?'+':'')+tot.toFixed(6)+'</div><div style="font-size:13px">Long: '+(sumL>=0?'+':'')+sumL.toFixed(6)+'<br><b>'+longs.length+'</b></div><div style="font-size:13px">Short: '+(sumS>=0?'+':'')+sumS.toFixed(6)+'<br><b>'+shorts.length+'</b></div>';
  document.getElementById('hist').innerHTML=S.history.map(x=>'<div class="histline"><b>'+x.lado+'</b><br>'+parseFloat(x.entrada||0).toFixed(6)+' -> '+parseFloat(x.saida||0).toFixed(6)+'<br>'+(x.hora_abrir||'--')+' -> '+(x.hora_fechar||'--')+'<br>Lucro '+f6(x.pnl_liquido)+'</div>').join('');
@@ -614,10 +673,9 @@ def toggle():
                 state["erro"] = "Saldo Bybit 0 - poe USDT no Unificado"
                 save(state)
                 return jsonify({"ok": False,"erro": "Saldo Bybit 0 - poe USDT no Unificado"}), 400
-            # ALAVANCAGEM NAO BLOQUEIA: tenta, se falhar guarda aviso e CONTINUA
             ok_lev, err_lev = bybit_leverage()
             if not ok_lev:
-                state["erro"] = "Aviso alavancagem (continua a operar): " + str(err_lev) + " - Poe 100x a mao na Bybit, em Hedge Mode"
+                state["erro"] = "Aviso alavancagem (continua a operar): " + str(err_lev) + " - Poe alavancagem a mao na Bybit, no BTCUSDT, em Hedge Mode"
                 log("ALAVANCAGEM AVISO, CONTINUA: " + str(err_lev))
             ok, msg = ex_limpeza()
             if not ok:
@@ -649,7 +707,6 @@ def toggle():
         state["pnl_liquido_acum"] = 0.0
         state["pnl_bruto_acum"] = 0.0
         state["taxas_acum"] = 0.0
-        # Nao apagar o aviso de alavancagem se ele existir: ele fica visivel como aviso
         if not str(state.get("erro", "")).startswith("Aviso alavancagem"):
             state["erro"] = ""
         state["price_hist"] = [r6(p)]
@@ -662,7 +719,17 @@ def toggle():
                     o["ordId"] = oid
                     o["hora_abrir"] = now()
                 else:
+                    # Se a 2a ordem falhar por margem, fica com 1 ordem e mostra o erro, nao trava tudo
                     state["erro"] = "Falha criar " + o["lado"] + ": " + err
+                    log("CRIAR FAIL " + o["lado"] + " " + str(err))
+                    # Remove a ordem que nao foi criada na Bybit, para nao ficar PENDING fantasma
+                    try:
+                        state["orders"].remove(o)
+                    except Exception:
+                        pass
+                    # Se falhou por margem, tenta recriar como PENDING virtual para tentar outra vez no ciclo seguinte via reposicionar
+                    # Nao: deixa so a ordem que foi criada. O ciclo vai repor quando houver margem.
+                    break
         state["execucao"] = "PAPEL - Treino com Bybit Real" if state["settings"].get("conta") == "PAPEL" else "Bybit REAL"
     else:
         if state["settings"].get("conta") == "REAL":
