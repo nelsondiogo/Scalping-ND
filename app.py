@@ -1,11 +1,11 @@
-# ND-SCALPING V6 - SO BYBIT - ADOTA SEMPRE
-# FIX: adota posicao real EM TODOS OS CICLOS. Antes so adotava no INICIAR, por isso um SHORT 0.003 orfao ficava fora do bot, PnL vivo 0 na app e -0.29 na Bybit, e o bot tentava criar limite novo e dava 110007 margem insuficiente. Agora: se ha posicao real, vira ACTIVE, usa qty real, nao cria limite duplicado.
-# REGRAS: nunca realizar perda, vira sem fechar, estacionada segue, oposta nao foge, trava so no passo, 1 fecha outra nasce, passo so dos Ajustes, saldo lido a Bybit, chaves SO no Environment.
+# ND-SCALPING V6 - SO BYBIT - CORRECAO DEFINITIVA
+# SALDO A BAIXAR - 3 CAUSAS CORRIGIDAS: 1) 2 ordens abriam no mesmo ciclo / mesmo preco = taxa a dobrar. 2) Fecho a LIMIT enchia la em baixo = escorregamento ate entrada. 3) Fantasma: fechava na Bybit, bot mantinha ACTIVE e abria outra = 3 posicoes.
+# REGRAS DEFINITIVAS: so 2 ordens, 1 ACTIVE + 1 PENDING, nunca 2 ACTIVE, nunca 2 no mesmo preco, so 1 ativacao por ciclo, passo so dos Ajustes, trava so no passo, 1 tick recuo fecha a MERCADO, nunca realizar perda - bloqueio ANTES de mandar, adota sempre, KILL verificado.
 import os, json, time, threading, hashlib, hmac, urllib.request, urllib.parse, urllib.error
 from datetime import datetime, timedelta
 from flask import Flask, request, jsonify, render_template_string
 app = Flask(__name__)
-DATA_FILE = "/tmp/nd_v6_bybit_adota.json"
+DATA_FILE = "/tmp/nd_v6_bybit_definitiva.json"
 def now(): return (datetime.utcnow() + timedelta(hours=1)).strftime("%H:%M:%S")
 def load():
     if os.path.exists(DATA_FILE):
@@ -193,14 +193,30 @@ def sync_thread():
             print(e)
         time.sleep(10)
 threading.Thread(target=sync_thread, daemon=True).start()
+def resolve_same_price(novo_ref, lado, excluir=None):
+    # NUNCA 2 ORDENS NO MESMO PRECO - se nova nasce em cima da outra, desloca 1 tick para fora
+    tick = get_tick()
+    for o in state["orders"]:
+        if excluir is not None and o is excluir:
+            continue
+        if abs(r6(novo_ref) - r6(o.get("ref") or 0)) < tick:
+            if lado == "LONG":
+                novo_ref = r6(o.get("ref") + tick)
+            else:
+                novo_ref = r6(o.get("ref") - tick)
+            log("MESMO PRECO EVITADO - " + lado + " deslocado 1 tick para " + str(r6(novo_ref)))
+    return r6(novo_ref)
 def mk(lado, ref, estacionado=False, qty=None):
     passo = get_passo()
+    ref = resolve_same_price(ref, lado)
     alvo = r6(ref + passo) if lado == "LONG" else r6(ref - passo)
     q = qty if qty is not None else qty_para(ref)
     return {"id": lado[0] + str(int(time.time() * 1000) % 1000000) + str(len(state["orders"])),"lado": lado,"tipo": "PENDING","estacionado": estacionado,"ref": r6(ref),"entrada": r6(ref),"alvo": alvo,"qty": r6(q),"pnl": 0.0,"pnl_bruto": 0.0,"pnl_liquido": 0.0,"falta_pts": 0.0,"trava": "ESTACIONADA" if estacionado else "","best": None,"armado": False,"fee_abrir": 0.0,"fee_fechar": 0.0,"hora_abrir": "A ESPERAR","hora_fechar": "A ESPERAR","ordId": None}
 def build_2(ref):
     passo = get_passo()
-    return [mk("LONG", r6(ref + passo)), mk("SHORT", r6(ref - passo))]
+    a = mk("LONG", r6(ref + passo))
+    b = mk("SHORT", r6(ref - passo))
+    return [a, b]
 def fee_abrir_real(o, price):
     if state["settings"].get("conta") == "REAL" and o.get("ordId"):
         d, err = bybit_signed("GET", "/v5/execution/list", {"category": "linear","orderId": str(o.get("ordId")),"limit": 20})
@@ -240,20 +256,17 @@ def ex_place_limit(lado, ref, qty=None):
             return None, err2
         return None, err
     return d["result"].get("orderId", ""), None
-def ex_close_limit(o, price):
+def ex_close_market(o):
     if state["settings"].get("conta") == "REAL":
         if not bybit_has_position(o["lado"]):
             return None, "POSICAO_ZERO"
     sym = PAR.get(state["settings"].get("moeda", "BTC"), "BTCUSDT")
-    moeda = state["settings"].get("moeda", "BTC")
-    tick = TICK.get(moeda, 0.1)
-    px = round(price / tick) * tick if tick > 0 else price
-    qty_real = o.get("qty") or qty_para(price)
+    qty_real = o.get("qty") or qty_para(o["ref"])
     if state["settings"].get("conta") == "REAL":
         q_real, _ = bybit_position_qty(o["lado"])
         if q_real > 0:
             qty_real = q_real
-    payload = {"category": "linear","symbol": sym,"side": "Sell" if o["lado"] == "LONG" else "Buy","orderType": "Limit","qty": str(qty_real),"price": str(px),"timeInForce": "GTC","positionIdx": 1 if o["lado"] == "LONG" else 2,"reduceOnly": True}
+    payload = {"category": "linear","symbol": sym,"side": "Sell" if o["lado"] == "LONG" else "Buy","orderType": "Market","qty": str(qty_real),"positionIdx": 1 if o["lado"] == "LONG" else 2,"reduceOnly": True}
     d, err = bybit_signed("POST", "/v5/order/create", None, payload)
     if not err:
         return d["result"].get("orderId", ""), None
@@ -288,36 +301,16 @@ def ex_kill():
     if (pend2 and len(pend2) > 0) or (pos2 and len(pos2) > 0):
         return False, "KILL incompleto - fecha manual na Bybit. Posicoes restantes: " + str(pos2)
     return True, "KILL ok"
-def ex_limpeza():
-    if state["settings"].get("conta") == "PAPEL":
-        return True, None
-    pend, err1 = bybit_pending()
-    if err1:
-        return False, "Nao consegui ver ordens velhas: " + err1
-    for o in pend or []:
-        bybit_cancel(o.get("ordId"))
-    pos, err2 = bybit_positions()
-    if err2:
-        return False, "Nao consegui ver posicoes velhas: " + err2
-    sym = PAR.get(state["settings"].get("moeda", "BTC"), "BTCUSDT")
-    for p in pos or []:
-        payload = {"category": "linear","symbol": sym,"side": "Sell" if p["lado"] == "LONG" else "Buy","orderType": "Market","qty": str(p["qty"]),"positionIdx": 1 if p["lado"] == "LONG" else 2,"reduceOnly": True}
-        d, err = bybit_signed("POST", "/v5/order/create", None, payload)
-        if err:
-            p2 = dict(payload)
-            p2["positionIdx"] = 0
-            bybit_signed("POST", "/v5/order/create", None, p2)
-    time.sleep(1.0)
-    pend2, _ = bybit_pending()
-    pos2, _ = bybit_positions()
-    if (pend2 and len(pend2) > 0) or (pos2 and len(pos2) > 0):
-        return False, "Limpeza incompleta"
-    return True, None
 def close_order(o, exit_price):
     price = exit_price
     qty = o.get("qty") or qty_para(o["ref"])
+    liq_antes = r6(o.get("pnl_liquido", 0) or 0)
+    if liq_antes <= 0:
+        log("FECHO NEGATIVO BLOQUEADO ANTES " + o["lado"] + " liquido " + str(liq_antes) + " - NAO MANDOU ORDEM")
+        state["erro"] = "Fecho negativo bloqueado " + o["lado"] + " " + str(liq_antes) + " - mantem posicao"
+        return "NEGATIVO"
     if state["settings"].get("conta") == "REAL":
-        oid, err = ex_close_limit(o, price)
+        oid, err = ex_close_market(o)
         if err == "POSICAO_ZERO":
             log("FANTASMA LIMPO " + o["lado"] + " - posicao zero na Bybit, volta a PENDING")
             state["erro"] = "Posicao zero na Bybit - fantasma limpo, volta a PENDING"
@@ -333,11 +326,6 @@ def close_order(o, exit_price):
             if not ainda:
                 break
             time.sleep(1.0)
-        pos2, _ = bybit_positions()
-        ainda2 = any(p["lado"] == o["lado"] for p in (pos2 or []))
-        if ainda2:
-            log("CLOSE ainda nao executou")
-            return "AGUARDAR"
         fee_close = 0.0
         pnl_real = None
         fill_px = None
@@ -366,11 +354,7 @@ def close_order(o, exit_price):
         else:
             pnl_bruto = r6(o.get("pnl_bruto") or 0)
         pnl_liq = r6(pnl_bruto - fee_total)
-        if pnl_liq <= 0:
-            log("FECHO NEGATIVO BLOQUEADO " + o["lado"] + " liquido " + str(pnl_liq))
-            state["erro"] = "Fecho negativo bloqueado " + o["lado"] + " " + str(pnl_liq) + " - mantem posicao"
-            return "NEGATIVO"
-        log("FECHO REAL " + o["lado"] + " qty " + str(qty) + " bruto " + str(pnl_bruto) + " taxas " + str(fee_total) + " liquido " + str(pnl_liq))
+        log("FECHO REAL MERCADO " + o["lado"] + " qty " + str(qty) + " bruto " + str(pnl_bruto) + " taxas " + str(fee_total) + " liquido " + str(pnl_liq))
     else:
         fee_abrir = r6(o.get("fee_abrir", 0) or 0)
         fee_close = calc_fee_maker(qty, price)
@@ -389,6 +373,7 @@ def close_order(o, exit_price):
     return pnl_liq
 def reposicionar_pendente(q, novo_ref, motivo):
     passo = get_passo()
+    novo_ref = resolve_same_price(novo_ref, q["lado"], excluir=q)
     era_estacionada = bool(q.get("estacionado"))
     q["ref"] = r6(novo_ref)
     q["entrada"] = r6(novo_ref)
@@ -443,10 +428,11 @@ def ativar(o, price):
     return True
 def adotar_posicoes_reais(price):
     if state["settings"].get("conta") != "REAL":
-        return
+        return False
     pos, err = bybit_positions()
     if err or not pos:
-        return
+        return False
+    # SO 1 ADOCAO POR CICLO - evita 2 ACTIVE ao mesmo tempo
     for p in pos or []:
         ja = any(o["lado"] == p["lado"] and o["tipo"] == "ACTIVE" for o in state["orders"])
         if ja:
@@ -456,7 +442,6 @@ def adotar_posicoes_reais(price):
                     o["ref"] = r6(p["entry"])
                     o["entrada"] = r6(p["entry"])
             continue
-        # Se ha PENDING do mesmo lado, transforma-o em ACTIVE com qty real, nao cria duplicado
         pend_same = None
         for o in state["orders"]:
             if o["lado"] == p["lado"] and o["tipo"] == "PENDING":
@@ -473,7 +458,10 @@ def adotar_posicoes_reais(price):
             pend_same["armado"] = False
             pend_same["trava"] = ""
             log("ADOTOU ORFAO - PENDING virou ACTIVE " + p["lado"] + " qty " + str(p["qty"]) + " entrada " + str(p["entry"]))
-            continue
+            return True
+        if len(state["orders"]) >= 2:
+            log("ADOCAO BLOQUEADA - ja ha 2 ordens, nao cria 3a")
+            return False
         novo = mk(p["lado"], r6(p["entry"]), False, r6(p["qty"]))
         novo["tipo"] = "ACTIVE"
         novo["hora_abrir"] = now()
@@ -481,6 +469,16 @@ def adotar_posicoes_reais(price):
         novo["entrada"] = r6(p["entry"])
         state["orders"].append(novo)
         log("ADOTOU POSICAO REAL " + p["lado"] + " qty " + str(p["qty"]) + " entrada " + str(p["entry"]))
+        return True
+    return False
+def corrigir_2_active():
+    actives = [o for o in state["orders"] if o["tipo"] == "ACTIVE"]
+    if len(actives) > 1:
+        # Mantem a mais antiga, estaciona a outra SEM FECHAR - nunca 2 ACTIVE
+        manter = actives[0]
+        for outro in actives[1:]:
+            log("CORRIGIR 2 ACTIVE - estaciona " + outro["lado"] + " mantem " + manter["lado"])
+            estacionar(outro)
 def bot_loop():
     while True:
         try:
@@ -504,11 +502,12 @@ def bot_loop():
                     time.sleep(1.0)
                     continue
                 tick = get_tick()
-                # ADOTA SEMPRE - em todos os ciclos, para orfao nao ficar fora do bot
                 if state["settings"].get("conta") == "REAL":
                     adotar_posicoes_reais(price)
+                corrigir_2_active()
                 orders = state["orders"]
                 fechou_trava = False
+                ja_ativou_neste_ciclo = False
                 for o in list(orders):
                     if o["tipo"] != "ACTIVE":
                         continue
@@ -554,7 +553,7 @@ def bot_loop():
                                 fechou_trava = True
                             elif res == "NEGATIVO":
                                 o["armado"] = False
-                                o["trava"] = "FECHO NEGATIVO BLOQUEADO - mantem posicao"
+                                o["trava"] = "FECHO NEGATIVO BLOQUEADO ANTES - mantem posicao"
                                 fechou_trava = True
                             elif res not in (None, "AGUARDAR"):
                                 try:
@@ -568,7 +567,7 @@ def bot_loop():
                                 if len(orders) < 2:
                                     orders.append(nova)
                                 state["last_follow"] = r6(price)
-                                log("FECHOU TRAVA 1 TICK, NASCE OUTRA " + lado_f)
+                                log("FECHOU TRAVA MERCADO, NASCE OUTRA " + lado_f)
                                 fechou_trava = True
                 if not fechou_trava:
                     actives = [o for o in orders if o["tipo"] == "ACTIVE"]
@@ -587,18 +586,25 @@ def bot_loop():
                                 log("VIRA SEM FECHAR - preco " + str(price) + " tocou " + lado_pen + " em " + str(pen["ref"]) + ", estaciona " + lado_act + " SEM PERDA REAL")
                                 estacionar(act)
                                 ativar(pen, price)
+                                ja_ativou_neste_ciclo = True
                                 state["last_follow"] = r6(price)
                                 save(state)
                             else:
                                 log("VIRA ADIADA - oposta tocou mas sem posicao confirmada na Bybit, espera enchimento")
-                if not any(o["tipo"] == "ACTIVE" for o in orders):
+                if not any(o["tipo"] == "ACTIVE" for o in orders) and not ja_ativou_neste_ciclo:
+                    # SO 1 ATIVACAO POR CICLO - ordena por distancia percorrida, ativa a mais proxima primeiro e para
+                    candidatos = []
                     for o in list(orders):
                         if o["tipo"] == "PENDING":
                             toca = (o["lado"] == "LONG" and price >= o["ref"]) or (o["lado"] == "SHORT" and price <= o["ref"])
                             if toca:
-                                ativou = ativar(o, price)
-                                if ativou:
-                                    break
+                                candidatos.append(o)
+                    if candidatos:
+                        candidatos.sort(key=lambda x: abs(price - x["ref"]))
+                        o = candidatos[0]
+                        ativou = ativar(o, price)
+                        if ativou:
+                            ja_ativou_neste_ciclo = True
                 for o in orders:
                     if o["tipo"] == "PENDING":
                         passou = (o["lado"] == "LONG" and price >= o["ref"]) or (o["lado"] == "SHORT" and price <= o["ref"])
@@ -688,8 +694,6 @@ def toggle():
                 state["erro"] = "Saldo Bybit 0 - poe USDT no Unificado"
                 save(state)
                 return jsonify({"ok": False,"erro": "Saldo Bybit 0 - poe USDT no Unificado"}), 400
-            # NAO faz limpeza cega se ha orfao que queremos adotar: esta versao adota, nao apaga. Se quiseres arranque limpo, carrega PARAR primeiro (KILL).
-            # Por isso aqui nao chama ex_limpeza(), para o SHORT 0.003 nao ser fechado a perda.
             pass
     state["running"] = not state["running"]
     if state["running"]:
@@ -722,6 +726,7 @@ def toggle():
         state["history"] = []
         if state["settings"].get("conta") == "REAL":
             adotar_posicoes_reais(p)
+            # SO 1 CRIACAO DE LIMITE POR VEZ - cria LONG, espera, depois SHORT, nunca as 2 no mesmo instante
             for o in list(state["orders"]):
                 if o["tipo"] == "ACTIVE":
                     continue
@@ -739,6 +744,7 @@ def toggle():
                     except Exception:
                         pass
                     break
+                time.sleep(0.5)
         state["execucao"] = "PAPEL - Treino com Bybit Real" if state["settings"].get("conta") == "PAPEL" else "Bybit REAL"
     else:
         if state["settings"].get("conta") == "REAL":
