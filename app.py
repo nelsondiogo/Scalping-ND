@@ -1,17 +1,18 @@
-# ND-SCALPING V6 - SO BYBIT - SEM RECUO - 1 TICK FECHA
+# ND-SCALPING V6 - SO BYBIT - SEGUE A CADA 5 - SEM RECUO 1 TICK
 # REGRAS DESTA VERSAO:
-# 1. SEM RECUO: so acompanha a favor. LONG sobe, acompanha. Se descer 1 tick (BTC 0.1), fecha no instante. SHORT desce, acompanha. Se subir 1 tick, fecha no instante.
-# 2. Trava so arma quando liquido > 0 com taxa maker. Depois de armada, 1 tick contra o melhor fecha. Nunca fecha negativa por causa da trava.
-# 3. 1 TICK FECHA, NASCE OUTRA: fechou LONG, nasce LONG a preco + passo. Fechou SHORT, nasce SHORT a preco - passo. Sempre 2 ordens.
-# 4. OPOSTA ACOMPANHA SEMPRE: LONG ACTIVE -> SHORT = preco - passo, a mexer sempre. SHORT ACTIVE -> LONG = preco + passo, a mexer sempre. Nunca congelada.
-# 5. PASSO NAO ESTA NO CODIGO: passo vem SO dos Ajustes. Se Ajustes passo = 0 ou vazio, bot nao arranca e pede para definir PASSO nos Ajustes.
-# 6. PENDENTE NAO PAGA TAXA: cancelar e recolocar LIMIT e gratis. Taxa so quando enche. Por ordem completa: 2 taxas maker (abrir + fechar). Taxa maker 0.0001.
-# 7. SALDO NAO ESTA NO CODIGO: saldo lido em tempo real a Bybit a cada 10 seg. Chaves SO no Environment do Render. PAPEL mostra real mas opera com simulado dos Ajustes. REAL usa real limitado ao Ajuste.
+# 1. SEGUE A CADA 5: pendentes so atualizam quando preco anda 5 pontos desde a ultima atualizacao. Nao atualiza a cada 0.1 tick para nao cancelar sem parar.
+# 2. SEM ACTIVE, AS 2 SEGUEM: LONG = preco + passo, SHORT = preco - passo. Sempre passo de distancia, Falta sempre = passo. Nunca paradas na Ref do inicio.
+# 3. COM ACTIVE, A OPOSTA SEGUE: LONG ACTIVE -> SHORT = preco - passo, a cada 5. SHORT ACTIVE -> LONG = preco + passo, a cada 5. Nunca congelada.
+# 4. SEM RECUO: so acompanha a favor. Trava arma quando liquido > 0 com taxa maker. Depois, 1 tick contra o melhor (BTC 0.1) fecha no instante. Trava armada nao desarma. Nunca fecha negativa.
+# 5. 1 TICK FECHA, NASCE OUTRA: fechou LONG, nasce LONG a preco + passo. Fechou SHORT, nasce SHORT a preco - passo. Sempre 2 ordens.
+# 6. PASSO NAO ESTA NO CODIGO: passo vem SO dos Ajustes. Se passo = 0, bot nao arranca e pede PASSO nos Ajustes.
+# 7. PENDENTE NAO PAGA TAXA: cancelar e recolocar LIMIT e gratis. Taxa so quando enche. Por ordem: 2 taxas maker 0.0001 (abrir + fechar).
+# 8. SALDO NAO ESTA NO CODIGO: lido em tempo real a Bybit a cada 10 seg. Chaves SO no Environment do Render. PAPEL mostra real mas opera com simulado. REAL usa real limitado ao Ajuste.
 import os, json, time, threading, hashlib, hmac, urllib.request, urllib.parse, urllib.error
 from datetime import datetime, timedelta
 from flask import Flask, request, jsonify, render_template_string
 app = Flask(__name__)
-DATA_FILE = "/tmp/nd_v6_bybit_sem_recuo.json"
+DATA_FILE = "/tmp/nd_v6_bybit_cada5.json"
 def now():
     return (datetime.utcnow() + timedelta(hours=1)).strftime("%H:%M:%S")
 def load():
@@ -30,6 +31,7 @@ PAR = {"BTC":"BTCUSDT","ETH":"ETHUSDT","SOL":"SOLUSDT","XRP":"XRPUSDT","DOGE":"D
 TICK = {"BTC":0.1,"ETH":0.01,"SOL":0.01,"XRP":0.0001,"DOGE":0.0001,"BNB":0.01,"ADA":0.0001,"AVAX":0.01,"LINK":0.001,"DOT":0.001,"LTC":0.01,"TRX":0.0001,"NEAR":0.001,"ARB":0.0001,"OP":0.0001,"SUI":0.0001,"APT":0.001,"PEPE":0.0000001,"SHIB":0.0000001,"TON":0.001,"POL":0.0001,"ATOM":0.001,"ETC":0.01,"FIL":0.001,"INJ":0.01}
 MINQ = {"BTC":0.001,"ETH":0.01,"SOL":0.1,"XRP":1,"DOGE":1,"BNB":0.01,"ADA":1,"AVAX":0.1,"LINK":0.1,"DOT":0.1,"LTC":0.01,"TRX":1,"NEAR":0.1,"ARB":1,"OP":1,"SUI":1,"APT":0.1,"PEPE":1000,"SHIB":1000,"TON":0.1,"POL":1,"ATOM":0.1,"ETC":0.1,"FIL":0.1,"INJ":0.1}
 MAKER = 0.0001
+SEGUIR_CADA = 5.0
 def get_passo():
     try:
         p = float(state["settings"].get("passo") or 0)
@@ -39,7 +41,7 @@ def get_passo():
 def get_tick():
     return TICK.get(state["settings"].get("moeda", "BTC"), 0.1)
 def default_state():
-    return {"running": False,"price": 0.0,"ref": 0.0,"saldo_conta": 0.0,"saldo_op": 0.0,"saldo_op_inicio": 0.0,"saldo_op_simulado": 0.0,"pnl_vivo": 0.0,"pnl_liquido_acum": 0.0,"pnl_bruto_acum": 0.0,"taxas_acum": 0.0,"orders": [],"history": [],"price_hist": [],"erro": "","fonte": "A ligar...","execucao": "PAPEL","settings": {"conta": "PAPEL","moeda": "BTC","saldo_op": 0.0,"saldo_op_limite": 0.0,"margem": 0.60,"alav": 100,"passo": 0.0,"lucro_op": 1.0},"last_update": "--"}
+    return {"running": False,"price": 0.0,"ref": 0.0,"last_follow": 0.0,"saldo_conta": 0.0,"saldo_op": 0.0,"saldo_op_inicio": 0.0,"saldo_op_simulado": 0.0,"pnl_vivo": 0.0,"pnl_liquido_acum": 0.0,"pnl_bruto_acum": 0.0,"taxas_acum": 0.0,"orders": [],"history": [],"price_hist": [],"erro": "","fonte": "A ligar...","execucao": "PAPEL","settings": {"conta": "PAPEL","moeda": "BTC","saldo_op": 0.0,"saldo_op_limite": 0.0,"margem": 0.60,"alav": 100,"passo": 0.0,"lucro_op": 1.0},"last_update": "--"}
 state = load() or default_state()
 for k, v in default_state().items():
     if k not in state:
@@ -368,6 +370,20 @@ def close_order(o, exit_price):
     state["history"].insert(0, {"lado": o["lado"],"entrada": r6(o["ref"]),"saida": r6(exit_price),"hora_abrir": o.get("hora_abrir", "--"),"hora_fechar": now(),"pnl_liquido": r6(pnl_liq),"pnl_bruto": r6(pnl_bruto),"fee_total": r6(fee_total)})
     state["history"] = state["history"][:200]
     return pnl_liq
+def reposicionar_pendente(q, novo_ref):
+    passo = get_passo()
+    q["ref"] = r6(novo_ref)
+    q["entrada"] = r6(novo_ref)
+    if q["lado"] == "LONG":
+        q["alvo"] = r6(novo_ref + passo)
+    else:
+        q["alvo"] = r6(novo_ref - passo)
+    if state["settings"].get("conta") == "REAL" and q.get("ordId"):
+        bybit_cancel(q.get("ordId"))
+        oid2, err2 = ex_place_limit(q["lado"], q["ref"])
+        if not err2:
+            q["ordId"] = oid2
+    log("SEGUE CADA 5: " + q["lado"] + " nova " + str(q["ref"]))
 def bot_loop():
     while True:
         try:
@@ -412,7 +428,6 @@ def bot_loop():
                         o["fee_fechar"] = r6(fee_fechar)
                         o["pnl_liquido"] = r6(o["pnl_bruto"] - fee_abrir - fee_fechar)
                         o["falta_pts"] = r6(max(0, passo - mov))
-                        # SEM RECUO: arma quando liquido > 0. Depois, 1 tick contra o melhor fecha no instante. Trava armada nao desarma.
                         if o["pnl_liquido"] > 0 and not o.get("armado"):
                             o["armado"] = True
                             o["best"] = r6(price)
@@ -430,7 +445,6 @@ def bot_loop():
                             else:
                                 recuo = r6(price - o["best"])
                             o["trava"] = "ARMADA Sem recuo - recuo " + str(r6(recuo)) + " / 1 tick " + str(tick)
-                            # 1 tick contra o melhor fecha, mesmo que liquido ja tenha caido um pouco, desde que ainda > 0. Nunca fecha negativa.
                             if recuo >= tick and o["pnl_liquido"] > 0:
                                 ref_f = o["ref"]
                                 lado_f = o["lado"]
@@ -450,6 +464,7 @@ def bot_loop():
                                         nova = mk(lado_f, r6(price - passo))
                                     if len(orders) < 2:
                                         orders.append(nova)
+                                    state["last_follow"] = r6(price)
                                     log("FECHOU 1 TICK, NASCE OUTRA " + lado_f)
                                     save(state)
                                     continue
@@ -467,29 +482,29 @@ def bot_loop():
                                 o["fee_abrir"] = r6(fee_a)
                                 log("ATIVOU " + o["lado"] + " a " + str(o["ref"]))
                                 break
-                else:
-                    active = [o for o in orders if o["tipo"] == "ACTIVE"][0]
-                    pend = [o for o in orders if o["tipo"] == "PENDING"]
-                    if pend:
-                        q = pend[0]
-                        # OPOSTA ACOMPANHA SEMPRE: sempre preco +/- passo dos Ajustes, nao so num sentido. Pendente a mexer nao paga taxa.
-                        if active["lado"] == "LONG":
-                            alvo = r6(price - passo)
-                        else:
-                            alvo = r6(price + passo)
-                        if abs(alvo - q["ref"]) >= 0.000001:
-                            q["ref"] = r6(alvo)
-                            q["entrada"] = r6(alvo)
+                # SEGUE A CADA 5 - corre sempre, com ou sem ACTIVE. So atualiza quando preco andou 5 desde a ultima vez.
+                last_f = float(state.get("last_follow") or 0)
+                if abs(price - last_f) >= SEGUIR_CADA:
+                    if not tem_active:
+                        # AS 2 SEGUEM
+                        for q in [o for o in orders if o["tipo"] == "PENDING"]:
                             if q["lado"] == "LONG":
-                                q["alvo"] = r6(alvo + passo)
+                                novo = r6(price + passo)
                             else:
-                                q["alvo"] = r6(alvo - passo)
-                            if state["settings"].get("conta") == "REAL" and q.get("ordId"):
-                                bybit_cancel(q.get("ordId"))
-                                oid2, err2 = ex_place_limit(q["lado"], q["ref"])
-                                if not err2:
-                                    q["ordId"] = oid2
-                # VIRADA: se preco passou a oposta e a ACTIVE ja fechou por 1 tick, a oposta ativa no proximo ciclo. Nao fica congelada.
+                                novo = r6(price - passo)
+                            reposicionar_pendente(q, novo)
+                    else:
+                        # OPOSTA SEGUE
+                        active = [o for o in orders if o["tipo"] == "ACTIVE"][0]
+                        pend = [o for o in orders if o["tipo"] == "PENDING"]
+                        if pend:
+                            q = pend[0]
+                            if active["lado"] == "LONG":
+                                novo = r6(price - passo)
+                            else:
+                                novo = r6(price + passo)
+                            reposicionar_pendente(q, novo)
+                    state["last_follow"] = r6(price)
                 vivo = r6(sum(o.get("pnl_liquido", 0) for o in orders if o["tipo"] == "ACTIVE"))
                 state["pnl_vivo"] = r6(vivo)
                 state["saldo_op"] = r6(state.get("saldo_op_inicio", 0) + state.get("pnl_liquido_acum", 0) + vivo)
@@ -507,7 +522,7 @@ HTML = '''
 <div id="tab-dash">
 <div class="card"><div class="small">Preco da corretora - Bybit</div><div class="big" id="precoTxt">--</div><div class="small">Saldo da conta - USDT Real Bybit (lido em tempo real, nao esta no codigo)</div><div class="big" id="saldoConta">--</div><div class="small">Em operacao</div><div class="big" id="saldoOp">--</div><div class="small">PnL vivo</div><div class="big" id="pnlVivo">--</div><div class="small">Lucro obtido na operacao</div><div class="big" id="lucroObtido">--</div><div id="erroBox"></div></div>
 <div class="card"><button id="mainBtn" class="btn btn-start" onclick="toggle()">INICIAR BOT</button></div>
-<div class="card"><b>ORDENS - SO 2 - SEM RECUO</b><div class="refbar" id="refbar">Ref: --</div><div class="grid"><div class="box short"><b>SHORT</b><div id="shorts"></div></div><div class="box long"><b>LONG</b><div id="longs"></div></div></div></div>
+<div class="card"><b>ORDENS - SO 2 - SEGUE A CADA 5</b><div class="refbar" id="refbar">Ref: --</div><div class="grid"><div class="box short"><b>SHORT</b><div id="shorts"></div></div><div class="box long"><b>LONG</b><div id="longs"></div></div></div></div>
 </div>
 <div id="tab-merc" class="hidden"><div class="card"><b>MERCADO - Bybit</b><div id="merc"></div><canvas id="chart" width="340" height="180" style="width:100%;background:#fff;border:1px solid #eee;border-radius:8px"></canvas><div id="contagem" class="small"></div></div></div>
 <div id="tab-hist" class="hidden"><div class="card"><b>HISTORICO</b><div id="histResumo"></div><div id="hist"></div></div></div>
@@ -535,7 +550,7 @@ function drawChart(){
  (S.orders||[]).forEach(o=>{let y=Y(o.ref); let x=o.lado==='LONG'?c.width*0.7:c.width*0.3; ctx.beginPath(); ctx.arc(x,Math.max(6,Math.min(c.height-6,y)),6,0,Math.PI*2); ctx.fillStyle=o.lado==='LONG'?'#0a8a3a':'#d32f2f'; ctx.fill();});
  let yL=Y(S.price||0); ctx.fillStyle='#111'; ctx.fillRect(0,Math.max(0,yL-1),c.width,2);
 }
-async function load(){let r=await fetch('/api/state');S=await r.json();document.getElementById('topConta').textContent=S.settings.conta;document.getElementById('topCorr').textContent='Bybit - '+S.settings.moeda+' - '+S.execucao;document.getElementById('precoTxt').textContent=parseFloat(S.price||0).toFixed(6);let st=document.getElementById('saldoConta');st.textContent=parseFloat(S.saldo_conta||0).toFixed(6);st.className='big '+(S.saldo_conta>=0?'green':'red');let so=document.getElementById('saldoOp');so.textContent=parseFloat(S.saldo_op||0).toFixed(6);so.className='big '+(S.saldo_op>=0?'green':'red');let pv=document.getElementById('pnlVivo');pv.textContent=f6(S.pnl_vivo);pv.className='big '+(S.pnl_vivo>=0?'green':'red');let lo=document.getElementById('lucroObtido');lo.textContent=f6(S.pnl_liquido_acum);lo.className='big '+(S.pnl_liquido_acum>=0?'green':'red');document.getElementById('erroBox').innerHTML=S.erro?'<div class="erro">'+S.erro+'</div>':'';document.getElementById('refbar').textContent='Ref: '+parseFloat(S.ref||0).toFixed(6)+' | Passo Ajustes: '+(S.settings.passo||0);document.getElementById('merc').innerHTML='Preco: '+parseFloat(S.price||0).toFixed(6)+' | Ref: '+parseFloat(S.ref||0).toFixed(6)+' | Fonte: '+S.fonte;document.getElementById('contagem').textContent=S.orders.length+' ordens - so 2';let sh=S.orders.filter(o=>o.lado==='SHORT').map(o=>'<div class="ord">'+o.lado+' - '+o.tipo+'<br>'+parseFloat(o.ref||0).toFixed(6)+' -> '+parseFloat(o.alvo||0).toFixed(6)+'<br>Lucro agora '+f6(o.pnl_liquido)+' - Bruto '+f6(o.pnl_bruto)+'<br>Falta '+parseFloat(o.falta_pts||0).toFixed(6)+' - '+(o.trava||'')+'</div>').join('')||'-';let lo2=S.orders.filter(o=>o.lado==='LONG').map(o=>'<div class="ord">'+o.lado+' - '+o.tipo+'<br>'+parseFloat(o.ref||0).toFixed(6)+' -> '+parseFloat(o.alvo||0).toFixed(6)+'<br>Lucro agora '+f6(o.pnl_liquido)+' - Bruto '+f6(o.pnl_bruto)+'<br>Falta '+parseFloat(o.falta_pts||0).toFixed(6)+' - '+(o.trava||'')+'</div>').join('')||'-';document.getElementById('shorts').innerHTML=sh;document.getElementById('longs').innerHTML=lo2;let btn=document.getElementById('mainBtn');btn.textContent=S.running?'PARAR ROBO':'INICIAR BOT';btn.className='btn '+(S.running?'btn-stop':'btn-start');
+async function load(){let r=await fetch('/api/state');S=await r.json();document.getElementById('topConta').textContent=S.settings.conta;document.getElementById('topCorr').textContent='Bybit - '+S.settings.moeda+' - '+S.execucao;document.getElementById('precoTxt').textContent=parseFloat(S.price||0).toFixed(6);let st=document.getElementById('saldoConta');st.textContent=parseFloat(S.saldo_conta||0).toFixed(6);st.className='big '+(S.saldo_conta>=0?'green':'red');let so=document.getElementById('saldoOp');so.textContent=parseFloat(S.saldo_op||0).toFixed(6);so.className='big '+(S.saldo_op>=0?'green':'red');let pv=document.getElementById('pnlVivo');pv.textContent=f6(S.pnl_vivo);pv.className='big '+(S.pnl_vivo>=0?'green':'red');let lo=document.getElementById('lucroObtido');lo.textContent=f6(S.pnl_liquido_acum);lo.className='big '+(S.pnl_liquido_acum>=0?'green':'red');document.getElementById('erroBox').innerHTML=S.erro?'<div class="erro">'+S.erro+'</div>':'';document.getElementById('refbar').textContent='Ref: '+parseFloat(S.ref||0).toFixed(6)+' | Passo Ajustes: '+(S.settings.passo||0)+' | Segue a cada 5';document.getElementById('merc').innerHTML='Preco: '+parseFloat(S.price||0).toFixed(6)+' | Ref: '+parseFloat(S.ref||0).toFixed(6)+' | Fonte: '+S.fonte;document.getElementById('contagem').textContent=S.orders.length+' ordens - so 2';let sh=S.orders.filter(o=>o.lado==='SHORT').map(o=>'<div class="ord">'+o.lado+' - '+o.tipo+'<br>'+parseFloat(o.ref||0).toFixed(6)+' -> '+parseFloat(o.alvo||0).toFixed(6)+'<br>Lucro agora '+f6(o.pnl_liquido)+' - Bruto '+f6(o.pnl_bruto)+'<br>Falta '+parseFloat(o.falta_pts||0).toFixed(6)+' - '+(o.trava||'')+'</div>').join('')||'-';let lo2=S.orders.filter(o=>o.lado==='LONG').map(o=>'<div class="ord">'+o.lado+' - '+o.tipo+'<br>'+parseFloat(o.ref||0).toFixed(6)+' -> '+parseFloat(o.alvo||0).toFixed(6)+'<br>Lucro agora '+f6(o.pnl_liquido)+' - Bruto '+f6(o.pnl_bruto)+'<br>Falta '+parseFloat(o.falta_pts||0).toFixed(6)+' - '+(o.trava||'')+'</div>').join('')||'-';document.getElementById('shorts').innerHTML=sh;document.getElementById('longs').innerHTML=lo2;let btn=document.getElementById('mainBtn');btn.textContent=S.running?'PARAR ROBO':'INICIAR BOT';btn.className='btn '+(S.running?'btn-stop':'btn-start');
  let longs=S.history.filter(x=>x.lado==='LONG'); let shorts=S.history.filter(x=>x.lado==='SHORT'); let sumL=longs.reduce((a,x)=>a+parseFloat(x.pnl_liquido||0),0); let sumS=shorts.reduce((a,x)=>a+parseFloat(x.pnl_liquido||0),0); let tot=sumL+sumS;
  document.getElementById('histResumo').innerHTML='<div class="small">Lucro Total</div><div class="big '+(tot>=0?'green':'red')+'">'+(tot>=0?'+':'')+tot.toFixed(6)+'</div><div style="font-size:13px">Long: '+(sumL>=0?'+':'')+sumL.toFixed(6)+'<br><b>'+longs.length+'</b></div><div style="font-size:13px">Short: '+(sumS>=0?'+':'')+sumS.toFixed(6)+'<br><b>'+shorts.length+'</b></div>';
  document.getElementById('hist').innerHTML=S.history.map(x=>'<div class="histline"><b>'+x.lado+'</b><br>'+parseFloat(x.entrada||0).toFixed(6)+' -> '+parseFloat(x.saida||0).toFixed(6)+'<br>'+(x.hora_abrir||'--')+' -> '+(x.hora_fechar||'--')+'<br>Lucro '+f6(x.pnl_liquido)+'</div>').join('');
@@ -579,6 +594,7 @@ def toggle():
             return jsonify({"ok": False,"erro": "Sem preco Bybit"}), 400
         state["price"] = r6(p)
         state["ref"] = r6(p)
+        state["last_follow"] = r6(p)
         if state["settings"].get("conta") == "PAPEL":
             state["saldo_op_inicio"] = r6(state["settings"]["saldo_op"])
             state["saldo_op"] = r6(state["settings"]["saldo_op"])
