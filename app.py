@@ -1,27 +1,26 @@
-# ND-SCALPING V6 - NAO FOGE - PASSOS NOS AJUSTES
-# REGRA NOVA, A CORRECAO DESTA VERSAO:
-# LONG SO DESCE, NUNCA SOBE A FUGIR. SHORT SO SOBE, NUNCA DESCE A FUGIR.
-# Se preco sobe: LONG fica parada a espera, SHORT sobe ao encontro do preco.
-# Se preco desce: SHORT fica parada a espera, LONG desce ao encontro do preco.
-# Ex: preco 100, passo 40, LONG 140 parada, SHORT 60 parada. Preco sobe 120: LONG 140 fica, SHORT 60 sobe para 80. Preco 140: LONG 140 ativa.
-# Ex: preco 100, passo 40. Preco desce 80: SHORT 60 fica, LONG 140 desce para 120. Preco 60: SHORT 60 ativa.
-# Unicas excecoes: 1) PENDING ia ficar em cima de ACTIVE, pula ACTIVE para a ponta. 2) Uma ativa e fecha, nasce outra na ponta.
-# REGRAS ANTERIORES MANTIDAS:
-# 1) GRID 3 POR LADO, TOTAL 6 PENDING VIRTUAL. LONG 105,110,115 / SHORT 95,90,85 quando preco 100, passo 5.
-# 2) PASSOS NOS AJUSTES: passo, qty, lucro_op, ordens_por_lado. Nada fixo no codigo.
-# 3) FECHA ATIVA A PROXIMA, NASCE OUTRA NA PONTA.
-# 4) PENDING PULA ACTIVE.
-# 5) MAX 3 ACTIVE: 1 LONG a sangrar no topo + 1 SHORT a sangrar no fundo + 1 a lucrar no meio.
-# 6) PRECO NUNCA ISOLADO: Sempre 3 em cima e 3 em baixo, coladas ao preco.
-# 7) TRAVA: So fecha se Se Fechar Agora > 0 e >= lucro_op. 1 tick de recuo fecha. Nunca fecha no negativo sozinha.
-# 8) TAXAS COMO BYBIT: PnL vivo = Bruto - Taxa abertura SO.
-# 9) PRESA / RESGATE: Falta > 10x passo = PRESA, resgate quando lucro ja feito cobrir.
-# 10) MERCADO ESTICADO: cartao do Mercado mais alto, grafico 380px, zoom so a volta do preco, etiquetas sem sobrepor, lista das ordens em baixo.
+# ND-SCALPING V6 - LIMPO - LUCRO E O PASSO
+# REGRAS LIMPAS, SEM CONFUSAO:
+# 1) SEM LUCRO_OP NOS AJUSTES. Lucro sai do passo. 1 passo desde abertura ate fecho = lucro.
+#    Ex: passo 40, qty 0.001, LONG 51207 -> preco 51247 = 40 pts = bruto 0.04 - taxas ~0.03 = lucro ~0.01. Travou, 1 tick de recuo, fecha.
+#    Se queres mais lucro por fecho, sobe o PASSO, nao ha campo de lucro.
+# 2) SEM QUANTIDADE DE ACTIVE. Sem teto, sem contar. Tocou, ativou. Nao ha vaga a libertar.
+#    Nao ha muitas abertas porque cada uma fecha assim que faz o seu passo.
+# 3) SEM MISTURAR. LONG so em cima do preco, SHORT so em baixo. Nenhuma atravessa o preco.
+#    LONG trava em preco + 1 tick, SHORT trava em preco - 1 tick, ficam coladas a borda a espera.
+# 4) FILA PUXADA PELA DA FRENTE. So a da frente segue o preco. As de tras seguem a da frente, a passo.
+#    Nao e o preco que puxa todas ao mesmo tempo.
+# 5) NUNCA FECHA NO NEGATIVO. So fecha se Se Fechar Agora > 0 E ja andou 1 passo a favor desde abertura.
+#    Se recuar e ainda nao tem lucro, nao fecha. Fica. Sem fecho por tempo, sem fecho para libertar vaga, sem fecho no KILL automatico.
+# 6) SEM HEDGE, SEM MAE, SEM PRESA, SEM RESGATE, SEM PONTE. So PENDING virtual + ACTIVE fixa.
+# 7) PENDING VIRTUAL, nunca limite real na Bybit. So vira ordem real quando preco toca.
+# 8) TAXAS COMO BYBIT: PnL vivo = Bruto - Taxa abertura SO. Se Fechar Agora = Bruto - Abertura - Fecho estimado.
+# 9) AJUSTES SO: conta, moeda, saldo, margem, alav, passo, ordens por lado, qty. SEM lucro_op.
+# 10) MERCADO ESTICADO: grafico 380px, zoom so a volta do preco, etiquetas sem sobrepor, lista em baixo.
 import os, json, time, threading, hashlib, hmac, urllib.request, urllib.parse, urllib.error
 from datetime import datetime, timedelta
 from flask import Flask, request, jsonify, render_template_string, make_response
 app = Flask(__name__)
-DATA_FILE = "/tmp/nd_v6_grid.json"
+DATA_FILE = "/tmp/nd_v6_limpo.json"
 def now(): return (datetime.utcnow() + timedelta(hours=1)).strftime("%H:%M:%S")
 def load():
     if os.path.exists(DATA_FILE):
@@ -40,8 +39,6 @@ TICK = {"BTC":0.1,"ETH":0.01,"SOL":0.01,"XRP":0.0001,"DOGE":0.0001,"BNB":0.01,"A
 MINQ = {"BTC":0.001,"ETH":0.01,"SOL":0.1,"XRP":1,"DOGE":1,"BNB":0.01,"ADA":1,"AVAX":0.1,"LINK":0.1,"DOT":0.1,"LTC":0.01,"TRX":1,"NEAR":0.1,"ARB":1,"OP":1,"SUI":1,"APT":0.1,"PEPE":1000,"SHIB":1000,"TON":0.1,"POL":1,"ATOM":0.1,"ETC":0.1,"FIL":0.1,"INJ":0.1}
 MAKER_EST = 0.0001
 TAKER_EST = 0.00055
-MIN_LUCRO = 0.001
-MAX_ACTIVE = 3
 def get_passo():
     try:
         return float(state["settings"].get("passo") or 0)
@@ -49,14 +46,6 @@ def get_passo():
         return 0
 def get_tick():
     return TICK.get(state["settings"].get("moeda", "BTC"), 0.1)
-def get_lucro_op():
-    try:
-        v = float(state["settings"].get("lucro_op") or 0)
-        if v <= 0:
-            return MIN_LUCRO
-        return v
-    except Exception:
-        return MIN_LUCRO
 def get_n_por_lado():
     try:
         v = int(state["settings"].get("ordens_por_lado") or 3)
@@ -76,7 +65,7 @@ def qty_para(price):
         pass
     return MINQ.get(state["settings"].get("moeda", "BTC"), 0.001)
 def default_state():
-    return {"running": False,"price": 0.0,"prev_price": 0.0,"ref": 0.0,"saldo_conta": 0.0,"saldo_op": 0.0,"saldo_op_inicio": 0.0,"saldo_op_simulado": 0.0,"pnl_vivo": 0.0,"pnl_liquido_acum": 0.0,"pnl_bruto_acum": 0.0,"taxas_acum": 0.0,"caixa_resgate": 0.0,"orders": [],"history": [],"price_hist": [],"erro": "","fonte": "A ligar...","execucao": "PAPEL","settings": {"conta": "PAPEL","moeda": "BTC","saldo_op": 0.0,"saldo_op_limite": 0.0,"margem": 0.60,"alav": 50,"passo": 40.0,"lucro_op": 0.05,"qty": 0.001,"ordens_por_lado": 3},"last_update": "--"}
+    return {"running": False,"price": 0.0,"prev_price": 0.0,"ref": 0.0,"saldo_conta": 0.0,"saldo_op": 0.0,"saldo_op_inicio": 0.0,"saldo_op_simulado": 0.0,"pnl_vivo": 0.0,"pnl_liquido_acum": 0.0,"pnl_bruto_acum": 0.0,"taxas_acum": 0.0,"orders": [],"history": [],"price_hist": [],"erro": "","fonte": "A ligar...","execucao": "PAPEL","settings": {"conta": "PAPEL","moeda": "BTC","saldo_op": 0.0,"saldo_op_limite": 0.0,"margem": 0.60,"alav": 50,"passo": 40.0,"ordens_por_lado": 3,"qty": 0.001},"last_update": "--"}
 state = load() or default_state()
 for k, v in default_state().items():
     if k not in state:
@@ -84,6 +73,9 @@ for k, v in default_state().items():
 for k, v in default_state()["settings"].items():
     if k not in state["settings"]:
         state["settings"][k] = v
+# Se estado antigo tinha lucro_op, ignora: lucro sai do passo, nao dos ajustes
+if "lucro_op" in state["settings"]:
+    del state["settings"]["lucro_op"]
 state["running"] = False
 state["orders"] = []
 def log(m):
@@ -274,7 +266,7 @@ def price_loop():
 threading.Thread(target=price_loop, daemon=True).start()
 def mk_virtual(lado, ref, qty=None):
     q = qty if qty is not None else qty_para(ref)
-    return {"id": lado[0] + str(int(time.time() * 1000000) % 1000000) + str(len(state["orders"])) + str(int(time.time()*100)%100),"lado": lado,"tipo": "PENDING","virtual": True,"papel": "GRID","ref": r6(ref),"entrada": r6(ref),"alvo": r6(ref),"qty": r6(q),"pnl": 0.0,"pnl_bruto": 0.0,"pnl_vivo": 0.0,"pnl_liquido": 0.0,"se_fechar_agora": 0.0,"falta_pts": 0.0,"trava": "VIRTUAL GRID - espera, nao foge","best": None,"armado": False,"mother_id": None,"mother_ref": None,"fee_abrir": 0.0,"fee_fechar": 0.0,"hora_abrir": "A ESPERAR","hora_fechar": "A ESPERAR","ordId": None,"criado_em": time.time(),"presa": False}
+    return {"id": lado[0] + str(int(time.time() * 1000000) % 1000000) + str(len(state["orders"])) + str(int(time.time()*100)%100),"lado": lado,"tipo": "PENDING","virtual": True,"papel": "GRID","ref": r6(ref),"entrada": r6(ref),"alvo": r6(ref),"qty": r6(q),"pnl": 0.0,"pnl_bruto": 0.0,"pnl_vivo": 0.0,"pnl_liquido": 0.0,"se_fechar_agora": 0.0,"falta_pts": 0.0,"trava": "VIRTUAL GRID - espera na zona","best": None,"armado": False,"fee_abrir": 0.0,"fee_fechar": 0.0,"hora_abrir": "A ESPERAR","hora_fechar": "A ESPERAR","ordId": None,"criado_em": time.time()}
 def build_grid(ref):
     passo = get_passo()
     n = get_n_por_lado()
@@ -285,116 +277,82 @@ def build_grid(ref):
         out.append(mk_virtual("SHORT", r6(ref - passo*i), None))
     return out
 def reposicionar_grid(price):
-    # NAO FOGE: LONG so desce, SHORT so sobe. Excecao: pula ACTIVE.
+    # LIMPO: LONG so em cima, SHORT so em baixo. Nenhuma atravessa o preco.
+    # So a da frente segue o preco. As de tras seguem a da frente, a passo.
     passo = get_passo()
     tick = get_tick()
     pend = [o for o in state["orders"] if o["tipo"] == "PENDING"]
     act = [o for o in state["orders"] if o["tipo"] == "ACTIVE"]
-    act_longs = sorted([o["ref"] for o in act if o["lado"] == "LONG"])
-    act_shorts = sorted([o["ref"] for o in act if o["lado"] == "SHORT"])
+    act_refs = [o["ref"] for o in act]
+    # LONG: frente = menor ref (mais perto do preco por cima)
     longs = sorted([o for o in pend if o["lado"] == "LONG"], key=lambda x: x["ref"])
+    if longs:
+        frente = longs[0]
+        alvo_frente = r6(price + passo)
+        # LONG so desce, nunca sobe a fugir: novo = min(antigo, alvo)
+        novo_frente = r6(min(frente["ref"], alvo_frente))
+        # Nunca atravessa: nunca <= preco. Trava em preco + tick.
+        if novo_frente <= price:
+            novo_frente = r6(price + tick)
+        # Pula ACTIVE: se novo_frente cai em cima de ACTIVE, pula para cima da ACTIVE
+        for a in sorted(act_refs):
+            if abs(novo_frente - a) < tick:
+                novo_frente = r6(a + passo)
+        frente["ref"] = r6(novo_frente)
+        frente["entrada"] = r6(novo_frente)
+        frente["trava"] = "VIRTUAL - LONG da frente, espera em cima" if novo_frente == frente["ref"] and price < novo_frente else "VIRTUAL - LONG da frente desceu"
+        # Tras seguem a frente, a passo, pulando ACTIVE
+        for idx, o in enumerate(longs[1:], start=1):
+            cand = r6(novo_frente + passo*idx)
+            for a in sorted(act_refs):
+                if abs(cand - a) < tick:
+                    cand = r6(cand + passo)
+            o["ref"] = r6(cand)
+            o["entrada"] = r6(cand)
+            o["trava"] = "VIRTUAL - LONG segue a da frente"
+    # SHORT: frente = maior ref (mais perto do preco por baixo)
     shorts = sorted([o for o in pend if o["lado"] == "SHORT"], key=lambda x: x["ref"], reverse=True)
-    # LONG: desejado = preco + passo*k, pulando ACTIVE. Novo = min(antigo, desejado) -> so desce, nunca sobe a fugir.
-    desej_long = []
-    k = 1
-    while len(desej_long) < len(longs):
-        cand = r6(price + passo*k)
-        pula = False
-        for a in act_longs:
-            if abs(cand - a) < tick:
-                pula = True
-                break
-        if not pula:
-            desej_long.append(cand)
-        k += 1
-        if k > 20:
-            break
-    for o, nr in zip(longs, desej_long):
-        colide = False
-        for a in act_longs:
-            if abs(o["ref"] - a) < tick:
-                colide = True
-                break
-        if colide:
-            # Pula ACTIVE: vai para desejado mesmo que seja para cima
-            if abs(o["ref"] - nr) > 0.000001:
-                o["ref"] = r6(nr)
-                o["entrada"] = r6(nr)
-                o["trava"] = "VIRTUAL - pulou ACTIVE para a ponta"
-        else:
-            novo = r6(min(o["ref"], nr))
-            if abs(o["ref"] - novo) > 0.000001:
-                o["ref"] = r6(novo)
-                o["entrada"] = r6(novo)
-                if novo < o["ref"]:
-                    o["trava"] = "VIRTUAL - LONG desceu ao encontro do preco"
-                else:
-                    o["trava"] = "VIRTUAL - LONG espera, preco a subir ao encontro dela"
-            else:
-                if price > o["ref"]:
-                    o["trava"] = "VIRTUAL - LONG espera, preco a subir ao encontro dela"
-                else:
-                    o["trava"] = "VIRTUAL - LONG desceu ao encontro do preco"
-    # SHORT: desejado = preco - passo*k, pulando ACTIVE. Novo = max(antigo, desejado) -> so sobe, nunca desce a fugir.
-    desej_short = []
-    k = 1
-    while len(desej_short) < len(shorts):
-        cand = r6(price - passo*k)
-        pula = False
-        for a in act_shorts:
-            if abs(cand - a) < tick:
-                pula = True
-                break
-        if not pula:
-            desej_short.append(cand)
-        k += 1
-        if k > 20:
-            break
-    for o, nr in zip(shorts, desej_short):
-        colide = False
-        for a in act_shorts:
-            if abs(o["ref"] - a) < tick:
-                colide = True
-                break
-        if colide:
-            if abs(o["ref"] - nr) > 0.000001:
-                o["ref"] = r6(nr)
-                o["entrada"] = r6(nr)
-                o["trava"] = "VIRTUAL - pulou ACTIVE para a ponta"
-        else:
-            novo = r6(max(o["ref"], nr))
-            if abs(o["ref"] - novo) > 0.000001:
-                o["ref"] = r6(novo)
-                o["entrada"] = r6(novo)
-                o["trava"] = "VIRTUAL - SHORT subiu ao encontro do preco"
-            else:
-                if price < o["ref"]:
-                    o["trava"] = "VIRTUAL - SHORT espera, preco a descer ao encontro dela"
-                else:
-                    o["trava"] = "VIRTUAL - SHORT subiu ao encontro do preco"
+    if shorts:
+        frente = shorts[0]
+        alvo_frente = r6(price - passo)
+        # SHORT so sobe, nunca desce a fugir: novo = max(antigo, alvo)
+        novo_frente = r6(max(frente["ref"], alvo_frente))
+        # Nunca atravessa: nunca >= preco. Trava em preco - tick.
+        if novo_frente >= price:
+            novo_frente = r6(price - tick)
+        for a in sorted(act_refs):
+            if abs(novo_frente - a) < tick:
+                novo_frente = r6(a - passo)
+        frente["ref"] = r6(novo_frente)
+        frente["entrada"] = r6(novo_frente)
+        frente["trava"] = "VIRTUAL - SHORT da frente, espera em baixo"
+        for idx, o in enumerate(shorts[1:], start=1):
+            cand = r6(novo_frente - passo*idx)
+            for a in sorted(act_refs):
+                if abs(cand - a) < tick:
+                    cand = r6(cand - passo)
+            o["ref"] = r6(cand)
+            o["entrada"] = r6(cand)
+            o["trava"] = "VIRTUAL - SHORT segue a da frente"
 def garantir_grid(price):
     passo = get_passo()
     n = get_n_por_lado()
     pend_l = [o for o in state["orders"] if o["tipo"] == "PENDING" and o["lado"] == "LONG"]
     pend_s = [o for o in state["orders"] if o["tipo"] == "PENDING" and o["lado"] == "SHORT"]
     if len(pend_l) < n:
-        act_longs = sorted([o["ref"] for o in state["orders"] if o["tipo"] == "ACTIVE" and o["lado"] == "LONG"])
+        base = max([o["ref"] for o in pend_l], default=r6(price + passo*n))
         for i in range(len(pend_l), n):
-            k = n + 1 + (i - len(pend_l))
-            cand = r6(price + passo*k)
-            for a in act_longs:
-                if abs(cand - a) < get_tick():
-                    cand = r6(cand + passo)
+            cand = r6(base + passo*(i - len(pend_l) + 1))
+            if cand <= price:
+                cand = r6(price + passo*(i+1))
             state["orders"].append(mk_virtual("LONG", cand, None))
             log("NASCE LONG NA PONTA " + str(cand))
     if len(pend_s) < n:
-        act_shorts = sorted([o["ref"] for o in state["orders"] if o["tipo"] == "ACTIVE" and o["lado"] == "SHORT"])
+        base = min([o["ref"] for o in pend_s], default=r6(price - passo*n))
         for i in range(len(pend_s), n):
-            k = n + 1 + (i - len(pend_s))
-            cand = r6(price - passo*k)
-            for a in act_shorts:
-                if abs(cand - a) < get_tick():
-                    cand = r6(cand - passo)
+            cand = r6(base - passo*(i - len(pend_s) + 1))
+            if cand >= price:
+                cand = r6(price - passo*(i+1))
             state["orders"].append(mk_virtual("SHORT", cand, None))
             log("NASCE SHORT NA PONTA " + str(cand))
 def ex_open_limit_then_market(lado, qty=None, limit_price=None):
@@ -448,7 +406,7 @@ def ex_open_limit_then_market(lado, qty=None, limit_price=None):
     if not fill_px:
         fill_px = r6(px)
     return oid, None, r6(fill_px), "LIMIT"
-def ex_close_market(o, resgate=False):
+def ex_close_market(o):
     if state["settings"].get("conta") == "REAL":
         if not bybit_has_position(o["lado"]):
             return None, "POSICAO_ZERO", None, 0.0
@@ -539,20 +497,17 @@ def ativar_virtual(o, price):
     o["se_fechar_agora"] = r6(o["pnl_liquido"])
     log("ATIVOU GRID " + str(modo) + " " + o["lado"] + " a " + str(r6(fill_px)))
     return True
-def close_active(o, exit_price, resgate=False):
+def close_active(o, exit_price):
     qty = o.get("qty") or qty_para(o["ref"])
     fee_abrir = r6(o.get("fee_abrir", 0) or 0)
     fee_fechar_est = calc_fee_est(qty, exit_price, True)
     se_fechar = r6(o.get("pnl_bruto", 0) - fee_abrir - fee_fechar_est)
-    if not resgate:
-        if se_fechar <= 0:
-            state["erro"] = "Fecho seria negativo, bloqueado - mantem " + o["lado"] + " - Se fechar agora " + str(se_fechar)
-            return "NEGATIVO"
-        if not o.get("armado"):
-            return "NEGATIVO"
-    else:
-        if state.get("pnl_liquido_acum", 0) + se_fechar < 0:
-            return "NEGATIVO"
+    # NUNCA FECHA NO NEGATIVO. So fecha se Se Fechar Agora > 0 e ja andou 1 passo a favor.
+    if se_fechar <= 0:
+        state["erro"] = "Fecho seria negativo, bloqueado - mantem " + o["lado"] + " - Se fechar agora " + str(se_fechar)
+        return "NEGATIVO"
+    if not o.get("armado"):
+        return "NEGATIVO"
     oid, err, fill_px, fee_close = ex_close_market(o)
     if err == "POSICAO_ZERO":
         log("FANTASMA LIMPO " + o["lado"])
@@ -572,21 +527,19 @@ def close_active(o, exit_price, resgate=False):
         else:
             pnl_bruto = r6(o.get("pnl_bruto") or 0)
         pnl_liq = r6(pnl_bruto - fee_total)
-        log("FECHO REAL " + ("RESGATE " if resgate else "") + o["lado"] + " bruto " + str(pnl_bruto) + " taxas " + str(fee_total) + " liquido " + str(pnl_liq))
+        log("FECHO REAL " + o["lado"] + " bruto " + str(pnl_bruto) + " taxas " + str(fee_total) + " liquido " + str(pnl_liq))
     else:
         fee_total = r6(fee_abrir + r6(fee_close))
         pnl_bruto = r6(o.get("pnl_bruto") or 0)
         pnl_liq = r6(pnl_bruto - fee_total)
-        log("FECHO PAPEL " + ("RESGATE " if resgate else "") + o["lado"] + " bruto " + str(pnl_bruto) + " taxas " + str(fee_total) + " liquido " + str(pnl_liq))
-    if not resgate and pnl_liq <= 0:
+        log("FECHO PAPEL " + o["lado"] + " bruto " + str(pnl_bruto) + " taxas " + str(fee_total) + " liquido " + str(pnl_liq))
+    if pnl_liq <= 0:
         state["erro"] = "Fecho seria negativo, bloqueado - mantem " + o["lado"]
         return "NEGATIVO"
     state["pnl_bruto_acum"] = r6(state.get("pnl_bruto_acum", 0) + pnl_bruto)
     state["pnl_liquido_acum"] = r6(state.get("pnl_liquido_acum", 0) + pnl_liq)
     state["taxas_acum"] = r6(state.get("taxas_acum", 0) + fee_total)
-    if resgate:
-        state["caixa_resgate"] = r6(state.get("caixa_resgate", 0) + pnl_liq)
-    state["history"].insert(0, {"lado": o["lado"],"qty": r6(qty),"entrada": r6(o["ref"]),"saida": r6(exit_price),"hora_abrir": o.get("hora_abrir", "--"),"hora_fechar": now(),"pnl_liquido": r6(pnl_liq),"pnl_bruto": r6(pnl_bruto),"fee_total": r6(fee_total),"resgate": resgate})
+    state["history"].insert(0, {"lado": o["lado"],"qty": r6(qty),"entrada": r6(o["ref"]),"saida": r6(exit_price),"hora_abrir": o.get("hora_abrir", "--"),"hora_fechar": now(),"pnl_liquido": r6(pnl_liq),"pnl_bruto": r6(pnl_bruto),"fee_total": r6(fee_total)})
     state["history"] = state["history"][:200]
     if not any(x["tipo"] == "ACTIVE" for x in state["orders"] if x is not o):
         state["erro"] = ""
@@ -605,10 +558,6 @@ def bot_loop():
                     time.sleep(0.5)
                     continue
                 tick = get_tick()
-                lucro_op = get_lucro_op()
-                prev = state.get("prev_price") or price
-                a_descer = price < prev
-                a_subir = price > prev
                 orders = state["orders"]
                 if not any(o["tipo"] == "ACTIVE" for o in orders):
                     if state.get("erro", "").startswith("Fecho seria negativo"):
@@ -628,16 +577,19 @@ def bot_loop():
                     o["pnl_vivo"] = r6(o["pnl_bruto"] - fee_abrir)
                     o["se_fechar_agora"] = r6(o["pnl_bruto"] - fee_abrir - fee_fechar_est)
                     o["pnl_liquido"] = r6(o["se_fechar_agora"])
-                    o["falta_pts"] = r6(max(0, (lucro_op + fee_abrir + fee_fechar_est) / qty - mov)) if qty > 0 else 0.0
-                    o["presa"] = bool(o["falta_pts"] > 10 * passo)
-                    if o.get("presa"):
-                        o["trava"] = "PRESA IMPOSSIVEL - Falta " + str(r6(o["falta_pts"])) + " > 10x passo - espera resgate"
-                    if o["se_fechar_agora"] >= lucro_op and not o.get("armado"):
+                    # LUCRO E O PASSO: andou 1 passo a favor desde abertura + Se Fechar Agora > 0 = travou
+                    o["falta_pts"] = r6(max(0, passo - mov))
+                    if o["se_fechar_agora"] > 0 and mov >= passo and not o.get("armado"):
                         o["armado"] = True
                         o["best"] = r6(price)
-                        o["trava"] = "TRAVADO - lucro_op " + str(lucro_op) + " atingido, 1 tick fecha com lucro"
+                        o["trava"] = "TRAVADO - fez 1 passo (" + str(passo) + ") desde abertura, 1 tick fecha com lucro"
                         log("TRAVADO " + o["lado"] + " se_fechar_agora " + str(o["se_fechar_agora"]))
                     if o.get("armado"):
+                        # Se voltou abaixo de 1 passo, desarma, espera fazer 1 passo outra vez, nao fecha no negativo
+                        if mov < passo or o["se_fechar_agora"] <= 0:
+                            o["armado"] = False
+                            o["trava"] = "DESARME - voltou abaixo de 1 passo, espera fazer 1 passo outra vez, nao fecha no negativo"
+                            continue
                         if o["lado"] == "LONG":
                             if o.get("best") is None or price > o["best"]:
                                 o["best"] = r6(price)
@@ -648,7 +600,7 @@ def bot_loop():
                             recuo = r6(o["best"] - price)
                         else:
                             recuo = r6(price - o["best"])
-                        o["trava"] = "TRAVADO - recuo " + str(r6(recuo)) + " / 1 tick " + str(tick) + " - Se fechar agora " + str(r6(o["se_fechar_agora"])) + " - Vivo Bybit " + str(r6(o["pnl_vivo"]))
+                        o["trava"] = "TRAVADO - fez 1 passo, recuo " + str(r6(recuo)) + " / 1 tick " + str(tick) + " - Se fechar agora " + str(r6(o["se_fechar_agora"])) + " - Vivo Bybit " + str(r6(o["pnl_vivo"]))
                         if recuo >= tick:
                             if o["se_fechar_agora"] <= 0:
                                 o["armado"] = False
@@ -656,7 +608,7 @@ def bot_loop():
                                 state["erro"] = ""
                                 continue
                             lado_f = o["lado"]
-                            res = close_active(o, price, resgate=False)
+                            res = close_active(o, price)
                             if res == "FANTASMA":
                                 try:
                                     orders.remove(o)
@@ -671,43 +623,15 @@ def bot_loop():
                                 except Exception:
                                     pass
                                 log("FECHOU COM LUCRO " + lado_f + " liquido " + str(res))
-                for o in list(orders):
-                    if o["tipo"] != "ACTIVE":
-                        continue
-                    if not o.get("presa"):
-                        continue
-                    if state.get("pnl_liquido_acum", 0) + r6(o.get("se_fechar_agora", 0)) >= 0:
-                        lado_r = o["lado"]
-                        res = close_active(o, price, resgate=True)
-                        if res not in (None, "NEGATIVO", "FANTASMA", "AGUARDAR"):
-                            try:
-                                orders.remove(o)
-                            except Exception:
-                                pass
-                            log("RESGATE FECHOU PRESA " + lado_r)
-                            break
-                        elif res == "FANTASMA":
-                            try:
-                                orders.remove(o)
-                            except Exception:
-                                pass
-                            break
                 reposicionar_grid(price)
                 garantir_grid(price)
-                actives_now = [x for x in orders if x["tipo"] == "ACTIVE"]
-                if len(actives_now) < MAX_ACTIVE:
-                    for o in sorted([x for x in orders if x["tipo"] == "PENDING"], key=lambda x: abs(x["ref"] - price)):
-                        toca = (o["lado"] == "LONG" and price >= o["ref"]) or (o["lado"] == "SHORT" and price <= o["ref"])
-                        if not toca:
-                            continue
-                        ja_atravessou = (o["lado"] == "LONG" and price >= o["ref"] + tick) or (o["lado"] == "SHORT" and price <= o["ref"] - tick)
-                        if not ja_atravessou:
-                            if a_descer and o["lado"] == "LONG":
-                                continue
-                            if a_subir and o["lado"] == "SHORT":
-                                continue
-                        ativar_virtual(o, price)
-                        break
+                # SEM TETO: tocou, ativou. Nao conta ACTIVE.
+                for o in sorted([x for x in orders if x["tipo"] == "PENDING"], key=lambda x: abs(x["ref"] - price)):
+                    toca = (o["lado"] == "LONG" and price >= o["ref"]) or (o["lado"] == "SHORT" and price <= o["ref"])
+                    if not toca:
+                        continue
+                    ativar_virtual(o, price)
+                    break
                 for o in orders:
                     if o["tipo"] == "PENDING":
                         o["falta_pts"] = r6(abs(o["ref"] - price))
@@ -726,22 +650,22 @@ HTML = '''
 </style></head><body>
 <div class="top"><b>ND-SCALPING</b> <span id="topConta"></span> <span id="topCorr" class="small"></span> <span id="vivoDot" class="vivo"></span></div>
 <div id="tab-dash">
-<div class="card"><div class="small">Preco da corretora - Bybit - vivo sozinho, sem refresh</div><div class="big" id="precoTxt">--</div><div class="small" id="ultLeitura">Ultima leitura: --</div><div class="small">Saldo da conta - USDT Total Bybit (Equity)</div><div class="big" id="saldoConta">--</div><div class="small">Em operacao</div><div class="big" id="saldoOp">--</div><div class="small">PnL vivo - Bybit: Bruto - Taxa abertura SO</div><div class="big" id="pnlVivo">--</div><div class="small">Lucro obtido - Bruto - Abertura - Fecho, so depois de fechar</div><div class="big" id="lucroObtido">--</div><div class="small">Caixa Resgate</div><div class="big" id="caixaResgate">--</div><div id="erroBox"></div></div>
+<div class="card"><div class="small">Preco da corretora - Bybit - vivo sozinho, sem refresh</div><div class="big" id="precoTxt">--</div><div class="small" id="ultLeitura">Ultima leitura: --</div><div class="small">Saldo da conta - USDT Total Bybit (Equity)</div><div class="big" id="saldoConta">--</div><div class="small">Em operacao</div><div class="big" id="saldoOp">--</div><div class="small">PnL vivo - Bybit: Bruto - Taxa abertura SO</div><div class="big" id="pnlVivo">--</div><div class="small">Lucro obtido - Bruto - Abertura - Fecho, so depois de fechar</div><div class="big" id="lucroObtido">--</div><div id="erroBox"></div></div>
 <div class="card"><button id="mainBtn" class="btn btn-start" onclick="toggle()">INICIAR BOT</button></div>
-<div class="card"><b>GRID FLUTUANTE - NAO FOGE - 3 POR LADO - MAX 3 ACTIVE</b><div class="refbar" id="refbar">Ref: --</div><div class="grid"><div class="box short"><b>SHORT - so sobe</b><div id="shorts"></div></div><div class="box long"><b>LONG - so desce</b><div id="longs"></div></div></div></div>
+<div class="card"><b>GRID LIMPO - LUCRO E O PASSO - SEM TETO ACTIVE - SEM MISTURAR</b><div class="refbar" id="refbar">Ref: --</div><div class="grid"><div class="box short"><b>SHORT - so em baixo</b><div id="shorts"></div></div><div class="box long"><b>LONG - so em cima</b><div id="longs"></div></div></div></div>
 </div>
-<div id="tab-merc" class="hidden"><div class="card-mercado"><b>MERCADO - NAO FOGE - ESTICADO</b><div class="small" style="margin:6px 0">LONG so desce, SHORT so sobe. Quem esta no caminho do preco, espera.</div><div style="font-size:14px;margin:6px 0" id="mercTop"></div><canvas id="chart" width="680" height="380"></canvas><div style="margin-top:10px"><b>ORDENS A VOLTA DO PRECO - de cima para baixo</b><div id="mercLista"></div></div><div id="contagem" class="small" style="margin-top:8px"></div></div></div>
+<div id="tab-merc" class="hidden"><div class="card-mercado"><b>MERCADO - LIMPO - ESTICADO</b><div class="small" style="margin:6px 0">LONG so em cima, SHORT so em baixo. Nenhuma atravessa o preco. Lucro = 1 passo desde abertura.</div><div style="font-size:14px;margin:6px 0" id="mercTop"></div><canvas id="chart" width="680" height="380"></canvas><div style="margin-top:10px"><b>ORDENS A VOLTA DO PRECO - de cima para baixo</b><div id="mercLista"></div></div><div id="contagem" class="small" style="margin-top:8px"></div></div></div>
 <div id="tab-hist" class="hidden"><div class="card"><b>HISTORICO</b><div id="histResumo"></div><div id="hist"></div></div></div>
-<div id="tab-aj" class="hidden"><div class="card"><b>AJUSTES - PASSOS AQUI, NAO NO CODIGO</b>
+<div id="tab-aj" class="hidden"><div class="card"><b>AJUSTES - SEM LUCRO_OP. LUCRO SAI DO PASSO.</b>
 <label>CONTA</label><select class="inp" id="f_conta_tipo"><option value="PAPEL">PAPEL</option><option value="REAL">REAL - Bybit</option></select>
 <label>MOEDA - 25</label><select class="inp" id="f_moeda"></select>
 <label>SALDO DA OPERACAO (USDT)</label><input class="inp" id="f_saldo_op">
 <label>MARGEM POR ORDEM</label><input class="inp" id="f_margem">
 <label>ALAVANCAGEM - so informativa, poe a mao na Bybit. BTC 50x, XRP 5x</label><input class="inp" id="f_alav">
-<label>PASSO - distancia entre ordens do grid - BTC 40 | XRP 0.0020 - NAO PODE SER 0</label><input class="inp" id="f_passo">
+<label>PASSO - distancia entre ordens E lucro por fecho - BTC 40 | XRP 0.0020 - NAO PODE SER 0 - Passo 40 = 1 passo de lucro por fecho</label><input class="inp" id="f_passo">
 <label>ORDENS POR LADO - 3 = 3 LONG + 3 SHORT = 6 PENDING - max 5</label><input class="inp" id="f_ordens">
 <label>QUANTIDADE POR ORDEM - BTC 0.001 | XRP 1 - NAO PODE SER 0</label><input class="inp" id="f_qty">
-<label>LUCRO POR OPERACAO - USDT - 0.02 ou 0.05 para scalping com qty 0.001, 1.0 precisa 1000 pontos, nunca arma</label><input class="inp" id="f_lucro">
+<div class="small">Sem campo de lucro. Lucro = 1 passo desde abertura ate fecho. Queres mais lucro por fecho? Sobe o PASSO.</div>
 <button class="btn btn-save" onclick="salvar()">GUARDAR</button></div></div>
 <div class="tabs"><button onclick="tab('dash',this)" class="on">Dashboard</button><button onclick="tab('merc',this)">Mercado</button><button onclick="tab('hist',this)">Historico</button><button onclick="tab('aj',this)">Ajustes</button></div>
 <script>
@@ -749,10 +673,10 @@ let S={}; let ajPreenchido=false; let MOEDAS=["BTC","ETH","SOL","XRP","DOGE","BN
 function tab(n,el){['dash','merc','hist','aj'].forEach(x=>document.getElementById('tab-'+x).classList.toggle('hidden',x!==n));document.querySelectorAll('.tabs button').forEach(b=>b.classList.remove('on'));el.classList.add('on')}
 function f6(v){let n=parseFloat(v||0);return (n>=0?'+':'')+n.toFixed(6)}
 function drawChart(){let c=document.getElementById('chart'); if(!c) return; let ctx=c.getContext('2d'); ctx.clearRect(0,0,c.width,c.height); let hist=S.price_hist||[]; let ords=S.orders||[]; let price=parseFloat(S.price||0); if(!price) return; let passo=parseFloat(S.settings.passo||40); let maxDist=passo*4; ords.forEach(o=>{let d=Math.abs(parseFloat(o.ref||0)-price); if(d>maxDist) maxDist=d;}); let half=Math.max(maxDist*1.35, passo*4.5); let mn=price-half; let mx=price+half; let Y=p=>{let t=(p-mn)/(mx-mn); return c.height-(t*(c.height-40))-20;}; ctx.beginPath(); ctx.strokeStyle='#111'; ctx.lineWidth=2; let shown=hist.slice(-80); shown.forEach((p,i)=>{let x=20+(i/(Math.max(1,shown.length-1)))*(c.width-40); let y=Y(p); if(y<4) y=4; if(y>c.height-4) y=c.height-4; if(i===0) ctx.moveTo(x,y); else ctx.lineTo(x,y)}); ctx.stroke(); ctx.beginPath(); ctx.strokeStyle='#111'; ctx.lineWidth=1; ctx.setLineDash([4,4]); let yP=Y(price); ctx.moveTo(0,yP); ctx.lineTo(c.width,yP); ctx.stroke(); ctx.setLineDash([]); ctx.fillStyle='#111'; ctx.font='bold 13px Arial'; ctx.fillText('PRECO '+price.toFixed(2), 8, yP-6); let sorted=[...ords].sort((a,b)=>parseFloat(b.ref)-parseFloat(a.ref)); let usedY=[]; sorted.forEach((o,idx)=>{let y=Y(parseFloat(o.ref||0)); let col=o.lado==='LONG'?'#0a8a3a':'#d32f2f'; ctx.beginPath(); ctx.moveTo(0,y); ctx.lineTo(c.width,y); ctx.strokeStyle=col; ctx.lineWidth=1.4; ctx.setLineDash([7,5]); ctx.stroke(); ctx.setLineDash([]); let label=o.lado+' '+parseFloat(o.ref||0).toFixed(2)+' ['+o.tipo+']'; if(o.tipo==='ACTIVE') label+=' FIXA'; else label+=' VIRTUAL'; let tw=ctx.measureText(label).width+16; let tx=10; if(idx%2===1) tx=c.width-tw-10; let ty=y-8; if(ty<12) ty=y+16; if(ty>c.height-16) ty=y-10; let clash=true; let tries=0; while(clash && tries<6){clash=usedY.some(uy=>Math.abs(uy-ty)<18); if(clash){ty+= (idx%2===0?18:-18); if(ty<12) ty=y+22; if(ty>c.height-16) ty=y-18; tries++;} else break;} usedY.push(ty); ctx.fillStyle='rgba(255,255,255,0.92)'; ctx.fillRect(tx-4, ty-13, tw, 18); ctx.fillStyle=col; ctx.font='bold 12px Arial'; ctx.fillText(label, tx+4, ty);});}
-function ordHtml(o){return '<div class="ord"><b>'+o.lado+' - '+o.tipo+'</b> '+(o.tipo==='PENDING'?'<b>(VIRTUAL GRID)</b>':'<b>(FIXA - ACTIVE)</b>')+' '+(o.presa?'<b>PRESA - espera resgate</b>':'')+'<br>Qty '+parseFloat(o.qty||0)+' | '+parseFloat(o.ref||0).toFixed(6)+'<br>Bruto '+f6(o.pnl_bruto)+' - Vivo Bybit '+f6(o.pnl_vivo)+' - Se fechar agora '+f6(o.se_fechar_agora)+'<br>Falta '+parseFloat(o.falta_pts||0).toFixed(6)+' - '+(o.trava||'')+'</div>';}
-async function load(){try{let r=await fetch('/api/state?t='+Date.now(),{cache:'no-store'});S=await r.json();}catch(e){document.getElementById('vivoDot').textContent=' ● SEM LIGACAO';document.getElementById('vivoDot').style.color='#d32f2f';return}document.getElementById('topConta').textContent=S.settings.conta;document.getElementById('topCorr').textContent='Bybit - '+S.settings.moeda+' - '+S.execucao;document.getElementById('vivoDot').textContent=' ● VIVO '+ (S.last_update||'');document.getElementById('vivoDot').style.color='#0a8a3a';document.getElementById('precoTxt').textContent=parseFloat(S.price||0).toFixed(6);document.getElementById('ultLeitura').textContent='Ultima leitura: '+(S.last_update||'--')+' | Fonte: '+S.fonte;let st=document.getElementById('saldoConta');st.textContent=parseFloat(S.saldo_conta||0).toFixed(6);st.className='big '+(S.saldo_conta>=0?'green':'red');let so=document.getElementById('saldoOp');so.textContent=parseFloat(S.saldo_op||0).toFixed(6);so.className='big '+(S.saldo_op>=0?'green':'red');let pv=document.getElementById('pnlVivo');pv.textContent=f6(S.pnl_vivo);pv.className='big '+(S.pnl_vivo>=0?'green':'red');let lo=document.getElementById('lucroObtido');lo.textContent=f6(S.pnl_liquido_acum);lo.className='big '+(S.pnl_liquido_acum>=0?'green':'red');document.getElementById('caixaResgate').textContent=f6(S.caixa_resgate||0);document.getElementById('erroBox').innerHTML=S.erro?'<div class="erro">ERRO: '+S.erro+'</div>':'';document.getElementById('refbar').textContent='Ref = Preco: '+parseFloat(S.price||0).toFixed(6)+' | Passo Ajustes: '+(S.settings.passo||0)+' | Ordens por lado: '+(S.settings.ordens_por_lado||3)+' | Qty: '+(S.settings.qty||0)+' | Lucro_op: '+(S.settings.lucro_op||0);document.getElementById('mercTop').textContent='Preco: '+parseFloat(S.price||0).toFixed(2)+' | Ref = Preco | Fonte: '+S.fonte+' | Passo: '+(S.settings.passo||0);let sortedMerc=[...(S.orders||[])].sort((a,b)=>parseFloat(b.ref)-parseFloat(a.ref));document.getElementById('mercLista').innerHTML=sortedMerc.map(o=>{let d=parseFloat(o.ref||0)-parseFloat(S.price||0); let distTxt=(d>=0?'+':'')+d.toFixed(2)+' pts do preco'; let cor=o.lado==='LONG'?'#0a8a3a':'#d32f2f'; return '<div class="ord-mercado"><span><b style="color:'+cor+'">'+o.lado+' '+parseFloat(o.ref||0).toFixed(2)+'</b> <span class="dist">'+o.tipo+(o.tipo==='ACTIVE'?' FIXA':' VIRTUAL')+(o.presa?' - PRESA':'')+'</span></span><span class="dist">'+distTxt+'</span></div>';}).join('')||'-';document.getElementById('contagem').textContent=S.orders.length+' ordens - grid '+(S.settings.ordens_por_lado||3)+'+'+(S.settings.ordens_por_lado||3)+', max 3 ACTIVE';let sh=S.orders.filter(o=>o.lado==='SHORT').map(o=>ordHtml(o)).join('')||'-';let lo2=S.orders.filter(o=>o.lado==='LONG').map(o=>ordHtml(o)).join('')||'-';document.getElementById('shorts').innerHTML=sh;document.getElementById('longs').innerHTML=lo2;let btn=document.getElementById('mainBtn');btn.textContent=S.running?'PARAR ROBO':'INICIAR BOT';btn.className='btn '+(S.running?'btn-stop':'btn-start'); let longs=S.history.filter(x=>x.lado==='LONG'); let shorts=S.history.filter(x=>x.lado==='SHORT'); let sumL=longs.reduce((a,x)=>a+parseFloat(x.pnl_liquido||0),0); let sumS=shorts.reduce((a,x)=>a+parseFloat(x.pnl_liquido||0),0); let tot=sumL+sumS; document.getElementById('histResumo').innerHTML='<div class="small">Lucro Total</div><div class="big '+(tot>=0?'green':'red')+'">'+(tot>=0?'+':'')+tot.toFixed(6)+'</div><div style="font-size:13px">Long: '+(sumL>=0?'+':'')+sumL.toFixed(6)+'<br><b>'+longs.length+'</b></div><div style="font-size:13px">Short: '+(sumS>=0?'+':'')+sumS.toFixed(6)+'<br><b>'+shorts.length+'</b></div>'; document.getElementById('hist').innerHTML=S.history.map(x=>'<div class="histline"><b>'+x.lado+'</b> '+(x.resgate?'<b>RESGATE</b>':'')+' Qty '+parseFloat(x.qty||0)+'<br>'+parseFloat(x.entrada||0).toFixed(6)+' -> '+parseFloat(x.saida||0).toFixed(6)+'<br>'+(x.hora_abrir||'--')+' -> '+(x.hora_fechar||'--')+'<br>Lucro '+f6(x.pnl_liquido)+'</div>').join(''); drawChart(); if(!ajPreenchido){ajPreenchido=true;let sel=document.getElementById('f_moeda'); sel.innerHTML=MOEDAS.map(m=>'<option value="'+m+'">'+m+'</option>').join(''); document.getElementById('f_conta_tipo').value=S.settings.conta;document.getElementById('f_moeda').value=S.settings.moeda;document.getElementById('f_saldo_op').value=S.settings.saldo_op;document.getElementById('f_margem').value=S.settings.margem;document.getElementById('f_alav').value=S.settings.alav;document.getElementById('f_passo').value=S.settings.passo;document.getElementById('f_ordens').value=S.settings.ordens_por_lado;document.getElementById('f_qty').value=S.settings.qty;document.getElementById('f_lucro').value=S.settings.lucro_op;}}
+function ordHtml(o){return '<div class="ord"><b>'+o.lado+' - '+o.tipo+'</b> '+(o.tipo==='PENDING'?'<b>(VIRTUAL GRID)</b>':'<b>(FIXA - ACTIVE)</b>')+'<br>Qty '+parseFloat(o.qty||0)+' | '+parseFloat(o.ref||0).toFixed(6)+'<br>Bruto '+f6(o.pnl_bruto)+' - Vivo Bybit '+f6(o.pnl_vivo)+' - Se fechar agora '+f6(o.se_fechar_agora)+'<br>Falta para 1 passo: '+parseFloat(o.falta_pts||0).toFixed(6)+' - '+(o.trava||'')+'</div>';}
+async function load(){try{let r=await fetch('/api/state?t='+Date.now(),{cache:'no-store'});S=await r.json();}catch(e){document.getElementById('vivoDot').textContent=' ● SEM LIGACAO';document.getElementById('vivoDot').style.color='#d32f2f';return}document.getElementById('topConta').textContent=S.settings.conta;document.getElementById('topCorr').textContent='Bybit - '+S.settings.moeda+' - '+S.execucao;document.getElementById('vivoDot').textContent=' ● VIVO '+ (S.last_update||'');document.getElementById('vivoDot').style.color='#0a8a3a';document.getElementById('precoTxt').textContent=parseFloat(S.price||0).toFixed(6);document.getElementById('ultLeitura').textContent='Ultima leitura: '+(S.last_update||'--')+' | Fonte: '+S.fonte;let st=document.getElementById('saldoConta');st.textContent=parseFloat(S.saldo_conta||0).toFixed(6);st.className='big '+(S.saldo_conta>=0?'green':'red');let so=document.getElementById('saldoOp');so.textContent=parseFloat(S.saldo_op||0).toFixed(6);so.className='big '+(S.saldo_op>=0?'green':'red');let pv=document.getElementById('pnlVivo');pv.textContent=f6(S.pnl_vivo);pv.className='big '+(S.pnl_vivo>=0?'green':'red');let lo=document.getElementById('lucroObtido');lo.textContent=f6(S.pnl_liquido_acum);lo.className='big '+(S.pnl_liquido_acum>=0?'green':'red');document.getElementById('erroBox').innerHTML=S.erro?'<div class="erro">ERRO: '+S.erro+'</div>':'';document.getElementById('refbar').textContent='Ref = Preco: '+parseFloat(S.price||0).toFixed(6)+' | Passo = Lucro: '+(S.settings.passo||0)+' | Ordens por lado: '+(S.settings.ordens_por_lado||3)+' | Qty: '+(S.settings.qty||0);document.getElementById('mercTop').textContent='Preco: '+parseFloat(S.price||0).toFixed(2)+' | Ref = Preco | Fonte: '+S.fonte+' | Passo = Lucro: '+(S.settings.passo||0);let sortedMerc=[...(S.orders||[])].sort((a,b)=>parseFloat(b.ref)-parseFloat(a.ref));document.getElementById('mercLista').innerHTML=sortedMerc.map(o=>{let d=parseFloat(o.ref||0)-parseFloat(S.price||0); let distTxt=(d>=0?'+':'')+d.toFixed(2)+' pts do preco'; let cor=o.lado==='LONG'?'#0a8a3a':'#d32f2f'; return '<div class="ord-mercado"><span><b style="color:'+cor+'">'+o.lado+' '+parseFloat(o.ref||0).toFixed(2)+'</b> <span class="dist">'+o.tipo+(o.tipo==='ACTIVE'?' FIXA':' VIRTUAL')+'</span></span><span class="dist">'+distTxt+'</span></div>';}).join('')||'-';document.getElementById('contagem').textContent=S.orders.length+' ordens - grid '+(S.settings.ordens_por_lado||3)+'+'+(S.settings.ordens_por_lado||3)+', sem teto ACTIVE, tocou-ativou';let sh=S.orders.filter(o=>o.lado==='SHORT').map(o=>ordHtml(o)).join('')||'-';let lo2=S.orders.filter(o=>o.lado==='LONG').map(o=>ordHtml(o)).join('')||'-';document.getElementById('shorts').innerHTML=sh;document.getElementById('longs').innerHTML=lo2;let btn=document.getElementById('mainBtn');btn.textContent=S.running?'PARAR ROBO':'INICIAR BOT';btn.className='btn '+(S.running?'btn-stop':'btn-start'); let longs=S.history.filter(x=>x.lado==='LONG'); let shorts=S.history.filter(x=>x.lado==='SHORT'); let sumL=longs.reduce((a,x)=>a+parseFloat(x.pnl_liquido||0),0); let sumS=shorts.reduce((a,x)=>a+parseFloat(x.pnl_liquido||0),0); let tot=sumL+sumS; document.getElementById('histResumo').innerHTML='<div class="small">Lucro Total</div><div class="big '+(tot>=0?'green':'red')+'">'+(tot>=0?'+':'')+tot.toFixed(6)+'</div><div style="font-size:13px">Long: '+(sumL>=0?'+':'')+sumL.toFixed(6)+'<br><b>'+longs.length+'</b></div><div style="font-size:13px">Short: '+(sumS>=0?'+':'')+sumS.toFixed(6)+'<br><b>'+shorts.length+'</b></div>'; document.getElementById('hist').innerHTML=S.history.map(x=>'<div class="histline"><b>'+x.lado+'</b> Qty '+parseFloat(x.qty||0)+'<br>'+parseFloat(x.entrada||0).toFixed(6)+' -> '+parseFloat(x.saida||0).toFixed(6)+'<br>'+(x.hora_abrir||'--')+' -> '+(x.hora_fechar||'--')+'<br>Lucro '+f6(x.pnl_liquido)+'</div>').join(''); drawChart(); if(!ajPreenchido){ajPreenchido=true;let sel=document.getElementById('f_moeda'); sel.innerHTML=MOEDAS.map(m=>'<option value="'+m+'">'+m+'</option>').join(''); document.getElementById('f_conta_tipo').value=S.settings.conta;document.getElementById('f_moeda').value=S.settings.moeda;document.getElementById('f_saldo_op').value=S.settings.saldo_op;document.getElementById('f_margem').value=S.settings.margem;document.getElementById('f_alav').value=S.settings.alav;document.getElementById('f_passo').value=S.settings.passo;document.getElementById('f_ordens').value=S.settings.ordens_por_lado;document.getElementById('f_qty').value=S.settings.qty;}}
 async function toggle(){if(S.running){if(!confirm('PARAR = KILL: vai cancelar TODAS as limites e fechar TODAS as posicoes na Bybit. Confirmas?')) return; let r=await fetch('/api/toggle',{method:'POST'}); let d={}; try{d=await r.json();}catch(e){} if(!r.ok){alert('NAO PAROU - KILL incompleto: '+(d.erro||'erro')+' - Fecha manual na Bybit'); } ajPreenchido=false;load();return} if(!S.settings.passo || S.settings.passo<=0){alert('Define PASSO nos Ajustes antes de iniciar. BTC 40 | XRP 0.0020 - NAO PODE SER 0'); return} if(!S.settings.qty || S.settings.qty<=0){alert('Define QTY nos Ajustes antes de iniciar. BTC 0.001 | XRP 1 - NAO PODE SER 0'); return} if(S.settings.conta==='REAL'){if(!confirm('ATENCAO: Vais operar com DINHEIRO REAL na Bybit. O bot vai LIMPAR e arrancar limpo. Confirmas?')) return} let r=await fetch('/api/toggle',{method:'POST'}); let d={}; try{d=await r.json();}catch(e){} if(!r.ok){alert('NAO INICIOU: '+(d.erro||'erro desconhecido')); } ajPreenchido=false;load()}
-async function salvar(){let b={conta:document.getElementById('f_conta_tipo').value,moeda:document.getElementById('f_moeda').value,saldo_op:parseFloat(document.getElementById('f_saldo_op').value),saldo_op_limite:parseFloat(document.getElementById('f_saldo_op').value),margem:parseFloat(document.getElementById('f_margem').value),alav:parseFloat(document.getElementById('f_alav').value),passo:parseFloat(document.getElementById('f_passo').value),ordens_por_lado:parseInt(document.getElementById('f_ordens').value),qty:parseFloat(document.getElementById('f_qty').value),lucro_op:parseFloat(document.getElementById('f_lucro').value)};if(!b.passo || b.passo<=0){alert('PASSO NAO PODE SER 0 - BTC 40 | XRP 0.0020');return} if(!b.qty || b.qty<=0){alert('QTY NAO PODE SER 0 - BTC 0.001 | XRP 1');return} if(!b.ordens_por_lado || b.ordens_por_lado<1 || b.ordens_por_lado>5){alert('ORDENS POR LADO tem que ser 1 a 5');return}await fetch('/api/settings',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(b)});alert('Guardado');ajPreenchido=false;load()}
+async function salvar(){let b={conta:document.getElementById('f_conta_tipo').value,moeda:document.getElementById('f_moeda').value,saldo_op:parseFloat(document.getElementById('f_saldo_op').value),saldo_op_limite:parseFloat(document.getElementById('f_saldo_op').value),margem:parseFloat(document.getElementById('f_margem').value),alav:parseFloat(document.getElementById('f_alav').value),passo:parseFloat(document.getElementById('f_passo').value),ordens_por_lado:parseInt(document.getElementById('f_ordens').value),qty:parseFloat(document.getElementById('f_qty').value)};if(!b.passo || b.passo<=0){alert('PASSO NAO PODE SER 0 - BTC 40 | XRP 0.0020');return} if(!b.qty || b.qty<=0){alert('QTY NAO PODE SER 0 - BTC 0.001 | XRP 1');return} if(!b.ordens_por_lado || b.ordens_por_lado<1 || b.ordens_por_lado>5){alert('ORDENS POR LADO tem que ser 1 a 5');return}await fetch('/api/settings',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(b)});alert('Guardado');ajPreenchido=false;load()}
 setInterval(load,500);load();
 </script></body></html>
 '''
@@ -816,7 +740,6 @@ def toggle():
         state["pnl_liquido_acum"] = 0.0
         state["pnl_bruto_acum"] = 0.0
         state["taxas_acum"] = 0.0
-        state["caixa_resgate"] = 0.0
         state["erro"] = ""
         state["price_hist"] = [r6(p)]
         state["orders"] = build_grid(state["ref"])
@@ -857,7 +780,11 @@ def settings():
                 return jsonify({"ok": False,"erro": "ORDENS POR LADO 1 a 5"}), 400
         except Exception:
             return jsonify({"ok": False,"erro": "ORDENS POR LADO invalido"}), 400
+    # Sem lucro_op: lucro sai do passo, ignora se vier
+    d.pop("lucro_op", None)
     state["settings"].update(d)
+    if "lucro_op" in state["settings"]:
+        del state["settings"]["lucro_op"]
     if state["settings"].get("conta") == "PAPEL":
         state["saldo_op_simulado"] = r6(d.get("saldo_op", state["saldo_op"]))
         state["saldo_op"] = state["saldo_op_simulado"]
