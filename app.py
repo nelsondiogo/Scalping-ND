@@ -1,20 +1,23 @@
-# ND-SCALPING V6 - REGRA ORIGINAL - ACTIVE FIXA, PENDING SEGUE SEMPRE
+# ND-SCALPING V6 - CORRIGIDO DE UMA VEZ - GRELHA RIGIDA
 # REGRA DE OPERACAO - NAO TROCAR:
 # Se uma ordem ativar e nao fechar, as outras seguem o preco na mesma.
 # ACTIVE ativou, fica FIXA, nao segue, nao foge, nao muda de preco.
 # As outras PENDING continuam a seguir o preco, mesmo com ACTIVE aberta. Nao param.
 # Subiu: LONG espera parada, SHORT segue para cima. Desceu: SHORT espera parada, LONG segue para baixo.
 # Tocou, congela e ativa. So a tocada congela. As outras continuam a seguir.
-# SEM TETO ACTIVE. Tocou, ativou. Sem pausa, sem 1 ACTIVE de cada vez, sem fila do mesmo lado parada.
-# PENDING: teto duro 5+5, frente exata preco +/- passo, LONG so em cima, SHORT so em baixo.
-# Sem misturar: PENDING nunca a menos de 1 passo de uma ACTIVE da mesma direcao. Se ficar, a casa apaga.
+# SEM TETO ACTIVE. Tocou, ativou. Sem pausa, sem 1 ACTIVE de cada vez.
+# CORRECAO INFINITAS - GRELHA RIGIDA:
+# PENDING so existe nas casas exatas: LONG preco+passo, +2*passo, +3*passo / SHORT preco-passo, -2*passo, -3*passo.
+# Qualquer PENDING fora da casa exata e apagada na hora. Ex: 52833.50 com preco 52865 passo 40 nao e casa, apaga.
+# Uma PENDING por casa, nunca duas. Sem duplicado a 8.50 da outra, sem frente velha.
+# Sem misturar: PENDING nunca a menos de 1 passo de uma ACTIVE da mesma direcao.
 # Trava 1 passo, 1 tick fecha com lucro. Nunca fecha no negativo.
 # Meta lucro operacao em Ajustes. Atingiu meta -> MODO FECHAR SO, nao abre mais, espera fechar, para sozinho.
 import os, json, time, threading, hashlib, hmac, urllib.request, urllib.parse, urllib.error
 from datetime import datetime, timedelta
 from flask import Flask, request, jsonify, render_template_string, make_response
 app = Flask(__name__)
-DATA_FILE = "/tmp/nd_v6_regra_original.json"
+DATA_FILE = "/tmp/nd_v6_rigido.json"
 def now(): return (datetime.utcnow() + timedelta(hours=1)).strftime("%H:%M:%S")
 def load():
     if os.path.exists(DATA_FILE):
@@ -278,110 +281,88 @@ def tocou(o, price):
         return price >= o["ref"]
     return price <= o["ref"]
 def sync_pending(price, prev_price):
-    # REGRA ORIGINAL: ACTIVE fixa, PENDING segue SEMPRE, mesmo com ACTIVE aberta. Sem pausa, sem teto ACTIVE.
+    # CORRIGIDO DE UMA VEZ - GRELHA RIGIDA - SEM INFINITAS
+    # ACTIVE fixa, PENDING segue SEMPRE, mesmo com ACTIVE aberta.
+    # PENDING so existe nas casas exatas preco +/- passo*i. Fora disso, apaga. Uma por casa.
     passo = get_passo()
     tick = get_tick()
     n = get_n_por_lado()
     if passo <= 0:
         return
-    a_subir = price > prev_price
-    a_descer = price < prev_price
     act = [o for o in state["orders"] if o["tipo"] == "ACTIVE"]
     pend = [o for o in state["orders"] if o["tipo"] == "PENDING"]
-    # 1) LIMPEZA: tira duplicado mesmo preco + mesmo lado, tira cruzada (LONG abaixo do preco, SHORT acima)
-    # Nao apaga PENDING por causa de ACTIVE existir. So apaga se estiver em cima de ACTIVE ou fora da zona.
-    vistos = set()
-    limpos = []
-    for o in pend:
-        chave = (o["lado"], round(float(o["ref"]), 4))
-        if chave in vistos:
-            continue
-        vistos.add(chave)
-        if o["lado"] == "LONG" and float(o["ref"]) <= price:
-            continue
-        if o["lado"] == "SHORT" and float(o["ref"]) >= price:
-            continue
-        # Sem misturar: se PENDING esta a menos de 1 passo de uma ACTIVE da mesma direcao, apaga essa casa
-        mistura = False
-        for a in act:
-            if a["lado"] == o["lado"] and abs(float(o["ref"]) - float(a["ref"])) < passo:
-                mistura = True
-                break
-        if mistura:
-            continue
-        limpos.append(o)
-    # 2) ESPERA E SEGUE - SEMPRE, mesmo com ACTIVE aberta
-    # Subiu: LONG espera parada, SHORT segue. Desceu: SHORT espera parada, LONG segue.
+    # Casas exatas desta volta
+    casas = {}
     for lado in ("LONG", "SHORT"):
-        lista = sorted([o for o in limpos if o["lado"] == lado], key=lambda x: x["ref"] if lado == "LONG" else -x["ref"])
-        segue = False
-        if lado == "LONG" and a_descer:
-            segue = True
-        if lado == "SHORT" and a_subir:
-            segue = True
-        if segue and lista:
-            if lado == "LONG":
-                frente = r6(price + passo)
-                for a in act:
-                    if abs(frente - float(a["ref"])) < passo:
-                        frente = r6(float(a["ref"]) + passo)
-                lista[0]["ref"] = r6(frente)
-                lista[0]["entrada"] = r6(frente)
-                lista[0]["trava"] = "VIRTUAL - LONG segue para baixo, frente exata preco+passo - ACTIVE fixa nao trava"
-                for idx, o in enumerate(lista[1:], start=1):
-                    cand = r6(frente + passo*idx)
-                    for a in act:
-                        if abs(cand - float(a["ref"])) < passo:
-                            cand = r6(float(a["ref"]) + passo*(idx+1))
-                    o["ref"] = r6(cand)
-                    o["entrada"] = r6(cand)
-                    o["trava"] = "VIRTUAL - LONG segue a da frente"
-            else:
-                frente = r6(price - passo)
-                for a in act:
-                    if abs(frente - float(a["ref"])) < passo:
-                        frente = r6(float(a["ref"]) - passo)
-                lista[0]["ref"] = r6(frente)
-                lista[0]["entrada"] = r6(frente)
-                lista[0]["trava"] = "VIRTUAL - SHORT segue para cima, frente exata preco-passo - ACTIVE fixa nao trava"
-                for idx, o in enumerate(lista[1:], start=1):
-                    cand = r6(frente - passo*idx)
-                    for a in act:
-                        if abs(cand - float(a["ref"])) < passo:
-                            cand = r6(float(a["ref"]) - passo*(idx+1))
-                    o["ref"] = r6(cand)
-                    o["entrada"] = r6(cand)
-                    o["trava"] = "VIRTUAL - SHORT segue a da frente"
-        elif not segue:
-            for o in lista:
-                o["trava"] = "VIRTUAL - " + lado + " espera parada, preco ao encontro dela - ACTIVE fixa nao trava"
-    # 3) TETO DURO PENDING + COMPLETAR SEM INFINITO: max n por lado, os mais perto do preco
-    final_pend = []
-    for lado in ("LONG", "SHORT"):
-        lista = sorted([o for o in limpos if o["lado"] == lado], key=lambda x: abs(float(x["ref"]) - price))
-        lista = lista[:n]
-        existentes = set(round(float(o["ref"]), 4) for o in lista)
+        lista_casas = []
         for i in range(1, n+1):
-            if len(lista) >= n:
+            c = r6(price + passo*i) if lado == "LONG" else r6(price - passo*i)
+            lista_casas.append(c)
+        casas[lado] = lista_casas
+    # 1) Reaproveita so PENDING que ja esta exatamente numa casa e nao colide com ACTIVE. Resto apaga.
+    # Isto mata frente velha 52833.50, 52732.10, duplicado a 8.50, etc.
+    mantidas = []
+    usadas = { "LONG": set(), "SHORT": set() }
+    for o in pend:
+        lado = o["lado"]
+        ref = r6(o["ref"])
+        # Tem de estar numa casa exata, tolerancia meio tick
+        casa_ok = None
+        for c in casas[lado]:
+            if abs(ref - c) <= max(tick*0.6, 0.05):
+                casa_ok = c
                 break
-            cand = r6(price + passo*i) if lado == "LONG" else r6(price - passo*i)
-            if round(float(cand), 4) in existentes:
+        if casa_ok is None:
+            continue
+        if casa_ok in usadas[lado]:
+            continue
+        # Sem misturar: a menos de 1 passo de ACTIVE mesma direcao, apaga essa casa
+        colide = False
+        for a in act:
+            if a["lado"] == lado and abs(casa_ok - float(a["ref"])) < passo - 0.001:
+                colide = True
+                break
+        if colide:
+            continue
+        # Cruzada: LONG tem de estar acima do preco, SHORT abaixo
+        if lado == "LONG" and casa_ok <= price:
+            continue
+        if lado == "SHORT" and casa_ok >= price:
+            continue
+        o["ref"] = r6(casa_ok)
+        o["entrada"] = r6(casa_ok)
+        o["trava"] = "VIRTUAL - " + lado + " na casa exata - ACTIVE fixa nao trava"
+        mantidas.append(o)
+        usadas[lado].add(casa_ok)
+    # 2) Completa as casas vazias - uma por casa, sem infinito
+    for lado in ("LONG", "SHORT"):
+        for c in casas[lado]:
+            if c in usadas[lado]:
                 continue
             colide = False
             for a in act:
-                if abs(cand - float(a["ref"])) < passo:
+                if a["lado"] == lado and abs(c - float(a["ref"])) < passo - 0.001:
                     colide = True
+                    break
             if colide:
                 continue
-            novo = mk_virtual(lado, cand, None)
+            if lado == "LONG" and c <= price:
+                continue
+            if lado == "SHORT" and c >= price:
+                continue
+            novo = mk_virtual(lado, c, None)
             novo["trava"] = "VIRTUAL - " + lado + " casa exata preco +/- passo"
-            lista.append(novo)
-            existentes.add(round(float(cand), 4))
+            mantidas.append(novo)
+            usadas[lado].add(c)
+    # 3) Ordena: LONG crescente, SHORT decrescente
+    final_pend = []
+    for lado in ("LONG", "SHORT"):
+        lst = [o for o in mantidas if o["lado"] == lado]
         if lado == "LONG":
-            lista = sorted(lista, key=lambda x: x["ref"])
+            lst = sorted(lst, key=lambda x: x["ref"])
         else:
-            lista = sorted(lista, key=lambda x: x["ref"], reverse=True)
-        final_pend.extend(lista)
+            lst = sorted(lst, key=lambda x: x["ref"], reverse=True)
+        final_pend.extend(lst)
     state["orders"] = act + final_pend
 def ex_open_limit_then_market(lado, qty=None, limit_price=None):
     sym = PAR.get(state["settings"].get("moeda", "BTC"), "BTCUSDT")
@@ -674,7 +655,6 @@ def bot_loop():
                     save(state)
                     time.sleep(0.2)
                     continue
-                # REGRA ORIGINAL: tocou, ativou - SEM TETO ACTIVE, SEM PAUSA. As outras seguem mesmo com ACTIVE aberta.
                 for o in sorted([x for x in orders if x["tipo"] == "PENDING"], key=lambda x: abs(x["ref"] - price)):
                     if tocou(o, price):
                         ativar_virtual(o, price)
@@ -699,9 +679,9 @@ HTML = '''
 <div id="tab-dash">
 <div class="card"><div class="small">Preco da corretora - Bybit - vivo sozinho, sem refresh</div><div class="big" id="precoTxt">--</div><div class="small" id="ultLeitura">Ultima leitura: --</div><div class="small">Saldo da conta - USDT Total Bybit (Equity)</div><div class="big" id="saldoConta">--</div><div class="small">Em operacao</div><div class="big" id="saldoOp">--</div><div class="small">PnL vivo - Bybit: Bruto - Taxa abertura SO</div><div class="big" id="pnlVivo">--</div><div class="small">Lucro obtido - Bruto - Abertura - Fecho, so depois de fechar</div><div class="big" id="lucroObtido">--</div><div id="metaBox"></div><div id="erroBox"></div></div>
 <div class="card"><button id="mainBtn" class="btn btn-start" onclick="toggle()">INICIAR BOT</button></div>
-<div class="card"><b>GRID - REGRA ORIGINAL - ACTIVE FIXA, PENDING SEGUE</b><div class="refbar" id="refbar">Ref: --</div><div class="grid"><div class="box short"><b>SHORT - espera quando desce, segue quando sobe</b><div id="shorts"></div></div><div class="box long"><b>LONG - espera quando sobe, segue quando desce</b><div id="longs"></div></div></div></div>
+<div class="card"><b>GRID - GRELHA RIGIDA - ACTIVE FIXA, PENDING SEGUE</b><div class="refbar" id="refbar">Ref: --</div><div class="grid"><div class="box short"><b>SHORT - espera quando desce, segue quando sobe</b><div id="shorts"></div></div><div class="box long"><b>LONG - espera quando sobe, segue quando desce</b><div id="longs"></div></div></div></div>
 </div>
-<div id="tab-merc" class="hidden"><div class="card-mercado"><b>MERCADO - REGRA ORIGINAL - ESTICADO</b><div class="small" style="margin:6px 0">Se uma ativar e nao fechar, as outras seguem o preco. Subiu: LONG espera, SHORT segue. Desceu: SHORT espera, LONG segue. Tocou, congela e ativa. Sem teto ACTIVE. Frente exata preco +/- passo.</div><div style="font-size:14px;margin:6px 0" id="mercTop"></div><canvas id="chart" width="680" height="380"></canvas><div style="margin-top:10px"><b>ORDENS A VOLTA DO PRECO - de cima para baixo</b><div id="mercLista"></div></div><div id="contagem" class="small" style="margin-top:8px"></div></div></div>
+<div id="tab-merc" class="hidden"><div class="card-mercado"><b>MERCADO - GRELHA RIGIDA - ESTICADO</b><div class="small" style="margin:6px 0">Se uma ativar e nao fechar, as outras seguem o preco. Subiu: LONG espera, SHORT segue. Desceu: SHORT espera, LONG segue. Tocou, congela e ativa. Sem teto ACTIVE. Frente exata preco +/- passo. Sem PENDING fora da casa exata.</div><div style="font-size:14px;margin:6px 0" id="mercTop"></div><canvas id="chart" width="680" height="380"></canvas><div style="margin-top:10px"><b>ORDENS A VOLTA DO PRECO - de cima para baixo</b><div id="mercLista"></div></div><div id="contagem" class="small" style="margin-top:8px"></div></div></div>
 <div id="tab-hist" class="hidden"><div class="card"><b>HISTORICO</b><div id="histResumo"></div><div id="hist"></div></div></div>
 <div id="tab-aj" class="hidden"><div class="card"><b>AJUSTES</b>
 <label>CONTA</label><select class="inp" id="f_conta_tipo"><option value="PAPEL">PAPEL</option><option value="REAL">REAL - Bybit</option></select>
