@@ -1,17 +1,18 @@
-# ND-SCALPING V6 - HEDGE POR MAE
-# REGRA MATEMATICA SIMPLES: 60 DA ATIVA A SANGRAR = NASCE HEDGE NA HORA, POR MAE, POR ORDEM DE QUEM SANGROU PRIMEIRO
-# LONG 56120.9 - 60 = 56060.9 toca = nasce LONG hedge. SHORT 55924.5 + 60 = 55984.5 toca = nasce SHORT hedge.
-# LONG bateu primeiro, ganha hedge primeiro. SHORT nao pode roubar lugar da LONG. Cada mae tem a sua hedge.
-# HEDGE MESMO LADO DA MAE: LONG sangrando = LONG hedge abaixo da mae. SHORT sangrando = SHORT hedge acima da mae.
-# NASCE A 40 DO PRECO NO INSTANTE DOS 60, ENTRE MAE E PRECO: LONG hedge = preco + 40, SHORT hedge = preco - 40. Fixa no nascimento, depois segue.
-# SEGUE PRECO SO PARA UM LADO: LONG hedge so desce, nunca sobe. SHORT hedge so sobe, nunca desce. Preco ao contrario = hedge PARA e espera. Nao salta de 55996.9 para 56080.3 quando preco desce.
-# LUCRA NO CAMINHO DE VOLTA: LONG hedge so ativa se preco esta a subir de volta para a mae. SHORT hedge so ativa se preco esta a descer de volta para a mae. Tocar no caminho de volta = ativa. Sem bloqueio das 2 ativas, hedge pode virar 3a ativa.
-# HEDGE MORRE SO SE A SUA MAE FECHAR: hedge ligada por mother_id, so essa hedge morre quando essa mae fechar. Hedge da outra mae fica. Sem orfa, sem morte cruzada.
+# ND-SCALPING V6 - HEDGE SEMPRE
+# REGRA: HEDGE NASCE SEMPRE QUE SITUACAO ACONTECE, NAO SO NO PRINCIPIO
+# 10:15 PROVA: SHORT 55633.7, preco 55945.0, distancia 311.3, 5x os 60, sem hedge viva, devia nascer hedge agora. Antes nao nascia porque hedge_criado ficou True no principio e nunca voltou a False.
+# CORRECAO: SEM hedge_criado PERMANENTE. A cada ciclo pergunta: mae sangra 60+ E NAO HA HEDGE VIVA PARA ESTA MAE? Entao nasce agora. Pode ser 2a, 3a, 4a hedge da mesma mae, mas nunca 2 ao mesmo tempo.
+# MAX 1 HEDGE VIVA POR MAE: hedge viva = hedge PENDING com mother_id = esta mae OU hedge ACTIVE com mother_id = esta mae. Se ja ha 1 viva, nao nasce outra. Nunca 3 SHORT vivas (10:05: SHORT 55674 + SHORT HEDGE 55711 + SHORT HEDGE DA HEDGE 55742).
+# HEDGE NAO CRIA HEDGE: so NORMAL e mae. HEDGE ACTIVE nunca e mae. Assim nao ha cadeia.
+# HEDGE MESMO LADO DA MAE: LONG sangrando = LONG hedge, SHORT sangrando = SHORT hedge. Nasce a 40 do preco no instante dos 60, entre mae e preco: LONG hedge = preco + 40, SHORT hedge = preco - 40.
+# SEGUE PRECO SO PARA UM LADO, SO 60 DO NASCIMENTO, DEPOIS FIXA: LONG hedge so desce, nunca sobe. SHORT hedge so sobe, nunca desce. Segue ate 60 do nascimento, depois para e fica fixa. Nao deixa recuo infinito. Ex: LONG hedge nasce 56100.9, desce no maximo ate 56040.9, depois fixa.
+# LUCRA NO CAMINHO DE VOLTA: LONG hedge so ativa se preco esta a subir de volta para a mae. SHORT hedge so ativa se preco esta a descer de volta para a mae. Tocar no caminho de volta = ativa, mesmo com 2 ativas, pode virar 3a.
+# HEDGE MORRE SO SE A SUA MAE FECHAR: hedge ligada por mother_id, so essa hedge morre quando essa mae fechar. Hedge da outra mae fica.
 import os, json, time, threading, hashlib, hmac, urllib.request, urllib.parse, urllib.error
 from datetime import datetime, timedelta
 from flask import Flask, request, jsonify, render_template_string, make_response
 app = Flask(__name__)
-DATA_FILE = "/tmp/nd_v6_hedge_mae.json"
+DATA_FILE = "/tmp/nd_v6_hedge_sempre.json"
 def now(): return (datetime.utcnow() + timedelta(hours=1)).strftime("%H:%M:%S")
 def load():
     if os.path.exists(DATA_FILE):
@@ -36,6 +37,7 @@ DIST_HEDGE = 60.0
 MAX_ACTIVE_NORMAL = 2
 MAX_ACTIVE_COM_HEDGE = 3
 MAX_TOTAL = 4
+MAX_SEGUIR_HEDGE = 60.0
 def get_passo():
     try:
         return float(state["settings"].get("passo") or 0)
@@ -255,12 +257,18 @@ def mk_virtual(lado, ref, qty=None, papel="NORMAL", mother_id=None, mother_ref=N
     passo = get_passo()
     if passo <= 0:
         passo = PASSO_NORMAL
-    return {"id": lado[0] + str(int(time.time() * 1000) % 1000000) + str(len(state["orders"])) + str(int(time.time()*100)%100),"lado": lado,"tipo": "PENDING","virtual": True,"papel": papel,"ref": r6(ref),"entrada": r6(ref),"alvo": r6(ref),"qty": r6(q),"pnl": 0.0,"pnl_bruto": 0.0,"pnl_liquido": 0.0,"falta_pts": 0.0,"trava": "VIRTUAL - " + papel + ", segue PRECO, nao oposta","best": None,"armado": False,"hedge_criado": False,"mother_id": mother_id,"mother_ref": mother_ref,"fee_abrir": 0.0,"fee_fechar": 0.0,"hora_abrir": "A ESPERAR","hora_fechar": "A ESPERAR","ordId": None,"criado_em": time.time()}
+    return {"id": lado[0] + str(int(time.time() * 1000) % 1000000) + str(len(state["orders"])) + str(int(time.time()*100)%100),"lado": lado,"tipo": "PENDING","virtual": True,"papel": papel,"ref": r6(ref),"entrada": r6(ref),"alvo": r6(ref),"qty": r6(q),"pnl": 0.0,"pnl_bruto": 0.0,"pnl_liquido": 0.0,"falta_pts": 0.0,"trava": "VIRTUAL - " + papel + ", segue PRECO, nao oposta","best": None,"armado": False,"hedge_criado": False,"mother_id": mother_id,"mother_ref": mother_ref,"hedge_birth_ref": r6(ref) if papel == "HEDGE" else None,"hedge_birth_price": None,"fee_abrir": 0.0,"fee_fechar": 0.0,"hora_abrir": "A ESPERAR","hora_fechar": "A ESPERAR","ordId": None,"criado_em": time.time()}
 def build_2_virtual(ref):
     passo = get_passo()
     if passo <= 0:
         passo = PASSO_NORMAL
     return [mk_virtual("LONG", r6(ref + passo), None, "NORMAL"), mk_virtual("SHORT", r6(ref - passo), None, "NORMAL")]
+def hedge_viva_para_mae(mae_id):
+    # HEDGE VIVA = hedge PENDING OU hedge ACTIVE com mother_id = esta mae. Se ha 1 viva, nao nasce outra. Se nao ha nenhuma, nasce agora, mesmo que seja 2a, 3a, 4a vez.
+    for o in state["orders"]:
+        if o.get("papel") == "HEDGE" and o.get("mother_id") == mae_id:
+            return True
+    return False
 def ex_open_limit_then_market(lado, qty=None, limit_price=None):
     sym = PAR.get(state["settings"].get("moeda", "BTC"), "BTCUSDT")
     q = qty if qty is not None else qty_para(state["price"])
@@ -399,8 +407,7 @@ def ativar_virtual(o, price):
     o["fee_abrir"] = r6(fee_abrir)
     o["pnl_bruto"] = 0.0
     o["pnl_liquido"] = 0.0
-    o["hedge_criado"] = False
-    # Se era hedge, ao ativar vira ativa independente, pode criar a sua propria hedge depois. Mantem mother_id para registo mas limpa flag.
+    # HEDGE ao ativar vira ACTIVE mas NUNCA vira mae. Mantem mother_id para saber de quem e, mas nao cria hedge. So NORMAL cria hedge.
     log("ATIVOU " + str(modo) + " " + o["lado"] + " papel " + str(o.get("papel")) + " mae " + str(o.get("mother_id")) + " a " + str(r6(fill_px)) + " qty " + str(qty))
     return True
 def close_active(o, exit_price):
@@ -469,20 +476,19 @@ def bot_loop():
                 a_descer = price < prev
                 a_subir = price > prev
                 orders = state["orders"]
-                # 0) LIMPEZA HEDGE ORFA POR MAE: hedge so vive se a SUA mae existir. Se mae fechou, SO essa hedge morre. Hedge da outra mae fica.
+                # 0) LIMPEZA HEDGE ORFA POR MAE: hedge so vive se a SUA mae existir e for ACTIVE NORMAL. Se mae fechou, SO essa hedge morre. Hedge da outra mae fica.
                 for hh in list(orders):
-                    if hh["tipo"] == "PENDING" and hh.get("papel") == "HEDGE":
-                        mae_existe = any(o["tipo"] == "ACTIVE" and o.get("id") == hh.get("mother_id") for o in orders)
+                    if hh.get("papel") == "HEDGE":
+                        mae_existe = any(o["tipo"] == "ACTIVE" and o.get("id") == hh.get("mother_id") and o.get("papel") == "NORMAL" for o in orders)
                         if not mae_existe:
-                            # Se mother_id vazio (versao antiga), usa lado como fallback e verifica se ha ativa desse lado
                             if hh.get("mother_id"):
-                                log("HEDGE ORFA REMOVIDA " + hh["lado"] + " mae " + str(hh.get("mother_id")) + " ref " + str(hh["ref"]) + " - sua mae fechou, outra mae fica")
+                                log("HEDGE ORFA REMOVIDA " + hh["lado"] + " mae " + str(hh.get("mother_id")) + " ref " + str(hh["ref"]) + " - sua mae fechou, outra mae fica. Proxima vez que mae sangrar 60 sem hedge viva, nasce outra.")
                                 try:
                                     orders.remove(hh)
                                 except Exception:
                                     pass
                             else:
-                                mae_lado = any(o["tipo"] == "ACTIVE" and o["lado"] == hh["lado"] for o in orders)
+                                mae_lado = any(o["tipo"] == "ACTIVE" and o["lado"] == hh["lado"] and o.get("papel") == "NORMAL" for o in orders)
                                 if not mae_lado:
                                     try:
                                         orders.remove(hh)
@@ -524,6 +530,7 @@ def bot_loop():
                         if recuo >= tick:
                             lado_f = o["lado"]
                             id_f = o.get("id")
+                            papel_f = o.get("papel")
                             res = close_active(o, price)
                             if res == "FANTASMA":
                                 try:
@@ -538,95 +545,113 @@ def bot_loop():
                                     orders.remove(o)
                                 except Exception:
                                     pass
-                                log("FECHOU COM LUCRO " + lado_f + " liquido " + str(res))
-                                # CORRIGIDO POR MAE: so morre hedge com mother_id == id da mae que fechou. Hedge da outra mae FICA.
-                                for hh in list(orders):
-                                    if hh["tipo"] == "PENDING" and hh.get("papel") == "HEDGE" and hh.get("mother_id") == id_f:
-                                        try:
-                                            orders.remove(hh)
-                                            log("HEDGE MORREU - sua mae " + lado_f + " " + str(id_f) + " fechou, outra mae fica")
-                                        except Exception:
-                                            pass
+                                log("FECHOU COM LUCRO " + lado_f + " papel " + str(papel_f) + " liquido " + str(res))
+                                # Se fechou NORMAL, SO morre hedge com mother_id == id da mae que fechou. Hedge da outra mae FICA.
+                                # Se fechou HEDGE, a mae NORMAL continua viva, sem hedge viva, na proxima vez que sangrar 60 nasce outra hedge. SEMPRE.
+                                if papel_f == "NORMAL":
+                                    for hh in list(orders):
+                                        if hh.get("papel") == "HEDGE" and hh.get("mother_id") == id_f:
+                                            try:
+                                                orders.remove(hh)
+                                                log("HEDGE MORREU - sua mae " + lado_f + " " + str(id_f) + " fechou, outra mae fica")
+                                            except Exception:
+                                                pass
                                 if not tem_ativa(lado_f) and not tem_pendente(lado_f):
                                     if lado_f == "LONG":
                                         orders.append(mk_virtual("LONG", r6(price + passo), qty_para(price), "NORMAL"))
                                     else:
                                         orders.append(mk_virtual("SHORT", r6(price - passo), qty_para(price), "NORMAL"))
-                # 2) LONG SO DESCE, NUNCA SOBE. SHORT SO SOBE, NUNCA DESCE. HEDGE SEGUE PRECO SO PARA UM LADO.
+                # 2) LONG SO DESCE, NUNCA SOBE. SHORT SO SOBE, NUNCA DESCE. HEDGE SEGUE PRECO SO PARA UM LADO, SO 60 DO NASCIMENTO, DEPOIS FIXA.
                 for vir in list(orders):
                     if vir["tipo"] != "PENDING":
                         continue
-                    if vir["lado"] == "LONG":
-                        novo = r6(price + passo)
-                        # LONG NORMAL e LONG HEDGE: SO DESCE. Se novo menor que ref, desce. Se maior, NAO SOBE, fica parada.
-                        if novo < vir["ref"]:
-                            vir["ref"] = novo
-                            vir["entrada"] = novo
-                        vir["alvo"] = r6(vir["ref"] + passo)
-                    else:
-                        novo = r6(price - passo)
-                        # SHORT NORMAL e SHORT HEDGE: SO SOBE. Se novo maior que ref, sobe. Se menor, NAO DESCE, fica parada.
-                        if novo > vir["ref"]:
-                            vir["ref"] = novo
-                            vir["entrada"] = novo
-                        vir["alvo"] = r6(vir["ref"] - passo)
                     if vir.get("papel") == "HEDGE":
-                        vir["trava"] = "HEDGE - mae " + str(vir.get("mother_id")) + " ref mae " + str(vir.get("mother_ref")) + " - segue PRECO so para um lado, lucra no caminho de volta"
+                        birth = vir.get("hedge_birth_ref")
+                        if birth is None:
+                            birth = vir["ref"]
+                            vir["hedge_birth_ref"] = r6(birth)
+                        if vir["lado"] == "LONG":
+                            novo = r6(price + passo)
+                            min_ref = r6(birth - MAX_SEGUIR_HEDGE)
+                            # LONG HEDGE: SO DESCE, e no maximo 60 do nascimento. Se novo menor que ref e maior ou igual ao minimo, desce. Se menor que minimo, fixa no minimo.
+                            if novo < vir["ref"]:
+                                if novo < min_ref:
+                                    novo = min_ref
+                                vir["ref"] = novo
+                                vir["entrada"] = novo
+                        else:
+                            novo = r6(price - passo)
+                            max_ref = r6(birth + MAX_SEGUIR_HEDGE)
+                            # SHORT HEDGE: SO SOBE, e no maximo 60 do nascimento. Se novo maior que ref e menor ou igual ao maximo, sobe. Se maior que maximo, fixa no maximo.
+                            if novo > vir["ref"]:
+                                if novo > max_ref:
+                                    novo = max_ref
+                                vir["ref"] = novo
+                                vir["entrada"] = novo
+                        vir["alvo"] = r6(vir["ref"] + passo) if vir["lado"] == "LONG" else r6(vir["ref"] - passo)
+                        vir["trava"] = "HEDGE SEMPRE - mae " + str(vir.get("mother_ref")) + " - segue PRECO so para um lado, so 60 do nascimento, depois fixa, lucra no caminho de volta"
                     else:
+                        if vir["lado"] == "LONG":
+                            novo = r6(price + passo)
+                            if novo < vir["ref"]:
+                                vir["ref"] = novo
+                                vir["entrada"] = novo
+                            vir["alvo"] = r6(vir["ref"] + passo)
+                        else:
+                            novo = r6(price - passo)
+                            if novo > vir["ref"]:
+                                vir["ref"] = novo
+                                vir["entrada"] = novo
+                            vir["alvo"] = r6(vir["ref"] - passo)
                         vir["trava"] = "VIRTUAL - " + str(vir.get("papel", "NORMAL")) + ", segue PRECO, para se reverter - LONG so desce, SHORT so sobe"
                     vir["falta_pts"] = r6(abs(vir["ref"] - price))
-                # 3) CORRIGIDO POR MAE, POR ORDEM DE QUEM SANGROU PRIMEIRO: 60 DA ATIVA A SANGRAR = NASCE HEDGE NA HORA, MESMO LADO, A 40 DO PRECO, ENTRE MAE E PRECO
-                # Ordena maes por distancia a sangrar DESC: LONG 178 primeiro que SHORT 112, LONG 115 primeiro que SHORT 60.
+                # 3) HEDGE SEMPRE: SEM FLAG PERMANENTE. A cada ciclo: mae NORMAL sangra 60+ E NAO HA HEDGE VIVA PARA ESTA MAE = NASCE AGORA. Pode ser 2a, 3a, 4a vez, mas nunca 2 ao mesmo tempo. Ordena por quem sangrou mais primeiro.
                 maes = []
                 for mae in list(orders):
                     if mae["tipo"] != "ACTIVE":
                         continue
-                    if mae.get("pnl_bruto", 0) >= 0:
+                    if mae.get("papel") != "NORMAL":
                         continue
-                    if mae.get("hedge_criado"):
+                    if mae.get("pnl_bruto", 0) >= 0:
                         continue
                     if mae["lado"] == "LONG":
                         dist = r6(mae["ref"] - price)
                     else:
                         dist = r6(price - mae["ref"])
                     if dist >= DIST_HEDGE:
+                        # JA HA HEDGE VIVA PARA ESTA MAE? Se sim, nao nasce outra agora. Se nao ha, nasce agora, SEMPRE.
+                        if hedge_viva_para_mae(mae.get("id")):
+                            continue
                         maes.append((dist, mae))
                 maes.sort(key=lambda x: x[0], reverse=True)
                 for dist, mae in maes:
-                    # Ja tem hedge para ESTA mae?
-                    existe = False
-                    for vv in orders:
-                        if vv.get("papel") == "HEDGE" and vv.get("mother_id") == mae.get("id"):
-                            existe = True
-                    if existe:
-                        continue
                     if len(orders) >= MAX_TOTAL:
                         continue
+                    # Dupla verificacao: outra mae pode ter criado hedge neste mesmo ciclo para esta mae? Nao, mother_id e unico.
+                    if hedge_viva_para_mae(mae.get("id")):
+                        continue
                     qty_m = mae.get("qty") or qty_para(price)
-                    # MESMO LADO: LONG mae -> LONG hedge, SHORT mae -> SHORT hedge. Nasce a 40 do preco, entre mae e preco.
                     if mae["lado"] == "LONG":
                         ref_h = r6(price + passo)
                     else:
                         ref_h = r6(price - passo)
                     nova = mk_virtual(mae["lado"], ref_h, qty_m, "HEDGE", mother_id=mae.get("id"), mother_ref=mae.get("ref"))
+                    nova["hedge_birth_ref"] = r6(ref_h)
+                    nova["hedge_birth_price"] = r6(price)
                     orders.append(nova)
-                    mae["hedge_criado"] = True
-                    log("HEDGE POR MAE CRIADO " + mae["lado"] + " mae " + str(mae.get("id")) + " ref mae " + str(mae.get("ref")) + " distancia " + str(dist) + " a 60, hedge ref " + str(ref_h) + " = preco +/- 40, MESMO LADO, segue preco, lucra no caminho de volta")
+                    log("HEDGE SEMPRE CRIADO " + mae["lado"] + " mae " + str(mae.get("id")) + " ref mae " + str(mae.get("ref")) + " distancia " + str(dist) + " a 60+, hedge ref " + str(ref_h) + " = preco +/- 40, MESMO LADO, segue preco so 60, lucra no caminho de volta. Se esta hedge morrer e mae continuar a sangrar, nasce outra.")
                 # 4) ATIVACAO: NORMAL por toque + direcao, max 2 ativas. HEDGE por toque NO CAMINHO DE VOLTA, pode virar 3a ativa.
-                # LONG hedge: preco >= ref E a subir (de volta para mae). SHORT hedge: preco <= ref E a descer (de volta para mae).
-                # Sem bloqueio das 2 ativas para hedge: hedge pode ativar mesmo com 2 ativas, vira 3a, porque e hedge.
                 for o in list(orders):
                     if o["tipo"] != "PENDING":
                         continue
                     if o.get("papel") == "HEDGE":
-                        mae_ok = any(x["tipo"] == "ACTIVE" and x.get("id") == o.get("mother_id") for x in orders)
+                        mae_ok = any(x["tipo"] == "ACTIVE" and x.get("id") == o.get("mother_id") and x.get("papel") == "NORMAL" for x in orders)
                         if not mae_ok:
                             continue
                         actives_now = [x for x in orders if x["tipo"] == "ACTIVE"]
                         if len(actives_now) >= MAX_ACTIVE_COM_HEDGE:
                             continue
                         if o["lado"] == "LONG":
-                            # LONG hedge: preco toca e esta a subir de volta para mae (mae esta acima)
                             if price >= o["ref"] and a_subir:
                                 ativar_virtual(o, price)
                                 break
@@ -682,9 +707,9 @@ HTML = '''
 <div id="tab-dash">
 <div class="card"><div class="small">Preco da corretora - Bybit - vivo sozinho, sem refresh</div><div class="big" id="precoTxt">--</div><div class="small" id="ultLeitura">Ultima leitura: --</div><div class="small">Saldo da conta - USDT Total Bybit (Equity)</div><div class="big" id="saldoConta">--</div><div class="small">Em operacao</div><div class="big" id="saldoOp">--</div><div class="small">PnL vivo</div><div class="big" id="pnlVivo">--</div><div class="small">Lucro obtido na operacao</div><div class="big" id="lucroObtido">--</div><div id="erroBox"></div></div>
 <div class="card"><button id="mainBtn" class="btn btn-start" onclick="toggle()">INICIAR BOT</button></div>
-<div class="card"><b>ORDENS - HEDGE POR MAE - 60 = HEDGE, SEGUE PRECO, LUCRA NO CAMINHO DE VOLTA</b><div class="refbar" id="refbar">Ref: --</div><div class="grid"><div class="box short"><b>SHORT</b><div id="shorts"></div></div><div class="box long"><b>LONG</b><div id="longs"></div></div></div></div>
+<div class="card"><b>ORDENS - HEDGE SEMPRE - NASCE SEMPRE QUE MAE SANGRA 60 SEM HEDGE VIVA</b><div class="refbar" id="refbar">Ref: --</div><div class="grid"><div class="box short"><b>SHORT</b><div id="shorts"></div></div><div class="box long"><b>LONG</b><div id="longs"></div></div></div></div>
 </div>
-<div id="tab-merc" class="hidden"><div class="card"><b>MERCADO - Bybit - ACTIVE = fixa, VIRTUAL = pendente, HEDGE = por mae</b><div id="merc"></div><canvas id="chart" width="340" height="180" style="width:100%;background:#fff;border:1px solid #eee;border-radius:8px"></canvas><div id="contagem" class="small"></div></div></div>
+<div id="tab-merc" class="hidden"><div class="card"><b>MERCADO - Bybit - ACTIVE = fixa, VIRTUAL = pendente, HEDGE = por mae, sempre</b><div id="merc"></div><canvas id="chart" width="340" height="180" style="width:100%;background:#fff;border:1px solid #eee;border-radius:8px"></canvas><div id="contagem" class="small"></div></div></div>
 <div id="tab-hist" class="hidden"><div class="card"><b>HISTORICO</b><div id="histResumo"></div><div id="hist"></div></div></div>
 <div id="tab-aj" class="hidden"><div class="card"><b>AJUSTES</b>
 <label>CONTA</label><select class="inp" id="f_conta_tipo"><option value="PAPEL">PAPEL</option><option value="REAL">REAL - Bybit</option></select>
@@ -702,8 +727,8 @@ let S={}; let ajPreenchido=false; let MOEDAS=["BTC","ETH","SOL","XRP","DOGE","BN
 function tab(n,el){['dash','merc','hist','aj'].forEach(x=>document.getElementById('tab-'+x).classList.toggle('hidden',x!==n));document.querySelectorAll('.tabs button').forEach(b=>b.classList.remove('on'));el.classList.add('on')}
 function f6(v){let n=parseFloat(v||0);return (n>=0?'+':'')+n.toFixed(6)}
 function drawChart(){let c=document.getElementById('chart'); if(!c) return; let ctx=c.getContext('2d'); ctx.clearRect(0,0,c.width,c.height); let hist=S.price_hist||[]; if(hist.length<2) return; let all=[...hist, ...(S.orders||[]).map(o=>o.ref), S.price||0]; let mn=Math.min(...all); let mx=Math.max(...all); if(mx===mn) mx=mn+1; let Y=p=>c.height-((p-mn)/(mx-mn))*(c.height-20)-10; ctx.beginPath(); ctx.strokeStyle='#111'; ctx.lineWidth=1.5; hist.forEach((p,i)=>{let x=i/(hist.length-1)*c.width; if(i===0) ctx.moveTo(x,Y(p)); else ctx.lineTo(x,Y(p))}); ctx.stroke(); let ords=S.orders||[]; let perto = ords.length===2 && Math.abs(ords[0].ref-ords[1].ref) < ((mx-mn)*0.08); (ords).forEach(o=>{let y=Y(o.ref); ctx.beginPath(); ctx.moveTo(0,y); ctx.lineTo(c.width,y); ctx.strokeStyle=o.lado==='LONG'?'#0a8a3a':'#d32f2f'; ctx.lineWidth=1.5; ctx.setLineDash([6,4]); ctx.stroke(); ctx.setLineDash([]); ctx.fillStyle=o.lado==='LONG'?'#0a8a3a':'#d32f2f'; ctx.font='bold 11px Arial'; let txt=o.lado+' '+parseFloat(o.ref||0).toFixed(4)+' ['+o.tipo+'] '+(o.papel||'')+(o.papel==='HEDGE'?' mae '+String(o.mother_ref||'' ):''); let ty; if(perto){ ty = o.lado==='LONG' ? y+13 : y-5; if(ty> c.height-4) ty=y-5; if(ty<11) ty=y+13; } else { if(o.lado==='LONG'){ ty = (y-5 < 11) ? y+13 : y-5; } else { ty = (y+13 > c.height-4) ? y-5 : y+13; } } ctx.fillText(txt, 4, ty);});}
-function ordHtml(o){return '<div class="ord"><b>'+o.lado+' - '+o.tipo+'</b> '+(o.tipo==='PENDING'?'<b>(VIRTUAL '+(o.papel||'')+')</b>':'<b>(FIXA - ACTIVE)</b>')+' '+(o.papel==='HEDGE'?'<b>HEDGE - mae '+parseFloat(o.mother_ref||0).toFixed(4)+' - segue preco, lucra no caminho de volta</b>':'')+'<br>Qty '+parseFloat(o.qty||0)+' | '+parseFloat(o.ref||0).toFixed(6)+'<br>Lucro agora '+f6(o.pnl_liquido)+' - Bruto '+f6(o.pnl_bruto)+'<br>Falta '+parseFloat(o.falta_pts||0).toFixed(6)+' - '+(o.trava||'')+'</div>';}
-async function load(){try{let r=await fetch('/api/state?t='+Date.now(),{cache:'no-store'});S=await r.json();}catch(e){document.getElementById('vivoDot').textContent=' ● SEM LIGACAO';document.getElementById('vivoDot').style.color='#d32f2f';return}document.getElementById('topConta').textContent=S.settings.conta;document.getElementById('topCorr').textContent='Bybit - '+S.settings.moeda+' - '+S.execucao;document.getElementById('vivoDot').textContent=' ● VIVO '+ (S.last_update||'');document.getElementById('vivoDot').style.color='#0a8a3a';document.getElementById('precoTxt').textContent=parseFloat(S.price||0).toFixed(6);document.getElementById('ultLeitura').textContent='Ultima leitura: '+(S.last_update||'--')+' | Fonte: '+S.fonte;let st=document.getElementById('saldoConta');st.textContent=parseFloat(S.saldo_conta||0).toFixed(6);st.className='big '+(S.saldo_conta>=0?'green':'red');let so=document.getElementById('saldoOp');so.textContent=parseFloat(S.saldo_op||0).toFixed(6);so.className='big '+(S.saldo_op>=0?'green':'red');let pv=document.getElementById('pnlVivo');pv.textContent=f6(S.pnl_vivo);pv.className='big '+(S.pnl_vivo>=0?'green':'red');let lo=document.getElementById('lucroObtido');lo.textContent=f6(S.pnl_liquido_acum);lo.className='big '+(S.pnl_liquido_acum>=0?'green':'red');document.getElementById('erroBox').innerHTML=S.erro?'<div class="erro">ERRO: '+S.erro+'</div>':'';document.getElementById('refbar').textContent='Ref: '+parseFloat(S.ref||0).toFixed(6)+' | Passo Ajustes: '+(S.settings.passo||0)+' | Qty: '+(S.settings.qty||0);document.getElementById('merc').innerHTML='Preco: '+parseFloat(S.price||0).toFixed(6)+' | Ref: '+parseFloat(S.ref||0).toFixed(6)+' | Fonte: '+S.fonte+' | ACTIVE = fixa, VIRTUAL = pendente, HEDGE = por mae';document.getElementById('contagem').textContent=S.orders.length+' ordens - base 2, hedge por mae, max 4';let sh=S.orders.filter(o=>o.lado==='SHORT').map(o=>ordHtml(o)).join('')||'-';let lo2=S.orders.filter(o=>o.lado==='LONG').map(o=>ordHtml(o)).join('')||'-';document.getElementById('shorts').innerHTML=sh;document.getElementById('longs').innerHTML=lo2;let btn=document.getElementById('mainBtn');btn.textContent=S.running?'PARAR ROBO':'INICIAR BOT';btn.className='btn '+(S.running?'btn-stop':'btn-start'); let longs=S.history.filter(x=>x.lado==='LONG'); let shorts=S.history.filter(x=>x.lado==='SHORT'); let sumL=longs.reduce((a,x)=>a+parseFloat(x.pnl_liquido||0),0); let sumS=shorts.reduce((a,x)=>a+parseFloat(x.pnl_liquido||0),0); let tot=sumL+sumS; document.getElementById('histResumo').innerHTML='<div class="small">Lucro Total</div><div class="big '+(tot>=0?'green':'red')+'">'+(tot>=0?'+':'')+tot.toFixed(6)+'</div><div style="font-size:13px">Long: '+(sumL>=0?'+':'')+sumL.toFixed(6)+'<br><b>'+longs.length+'</b></div><div style="font-size:13px">Short: '+(sumS>=0?'+':'')+sumS.toFixed(6)+'<br><b>'+shorts.length+'</b></div>'; document.getElementById('hist').innerHTML=S.history.map(x=>'<div class="histline"><b>'+x.lado+'</b> Qty '+parseFloat(x.qty||0)+'<br>'+parseFloat(x.entrada||0).toFixed(6)+' -> '+parseFloat(x.saida||0).toFixed(6)+'<br>'+(x.hora_abrir||'--')+' -> '+(x.hora_fechar||'--')+'<br>Lucro '+f6(x.pnl_liquido)+'</div>').join(''); drawChart(); if(!ajPreenchido){ajPreenchido=true;let sel=document.getElementById('f_moeda'); sel.innerHTML=MOEDAS.map(m=>'<option value="'+m+'">'+m+'</option>').join(''); document.getElementById('f_conta_tipo').value=S.settings.conta;document.getElementById('f_moeda').value=S.settings.moeda;document.getElementById('f_saldo_op').value=S.settings.saldo_op;document.getElementById('f_margem').value=S.settings.margem;document.getElementById('f_alav').value=S.settings.alav;document.getElementById('f_passo').value=S.settings.passo;document.getElementById('f_qty').value=S.settings.qty;document.getElementById('f_lucro').value=S.settings.lucro_op;}}
+function ordHtml(o){return '<div class="ord"><b>'+o.lado+' - '+o.tipo+'</b> '+(o.tipo==='PENDING'?'<b>(VIRTUAL '+(o.papel||'')+')</b>':'<b>(FIXA - ACTIVE)</b>')+' '+(o.papel==='HEDGE'?'<b>HEDGE SEMPRE - mae '+parseFloat(o.mother_ref||0).toFixed(4)+' - segue preco so 60, lucra no caminho de volta</b>':'')+'<br>Qty '+parseFloat(o.qty||0)+' | '+parseFloat(o.ref||0).toFixed(6)+'<br>Lucro agora '+f6(o.pnl_liquido)+' - Bruto '+f6(o.pnl_bruto)+'<br>Falta '+parseFloat(o.falta_pts||0).toFixed(6)+' - '+(o.trava||'')+'</div>';}
+async function load(){try{let r=await fetch('/api/state?t='+Date.now(),{cache:'no-store'});S=await r.json();}catch(e){document.getElementById('vivoDot').textContent=' ● SEM LIGACAO';document.getElementById('vivoDot').style.color='#d32f2f';return}document.getElementById('topConta').textContent=S.settings.conta;document.getElementById('topCorr').textContent='Bybit - '+S.settings.moeda+' - '+S.execucao;document.getElementById('vivoDot').textContent=' ● VIVO '+ (S.last_update||'');document.getElementById('vivoDot').style.color='#0a8a3a';document.getElementById('precoTxt').textContent=parseFloat(S.price||0).toFixed(6);document.getElementById('ultLeitura').textContent='Ultima leitura: '+(S.last_update||'--')+' | Fonte: '+S.fonte;let st=document.getElementById('saldoConta');st.textContent=parseFloat(S.saldo_conta||0).toFixed(6);st.className='big '+(S.saldo_conta>=0?'green':'red');let so=document.getElementById('saldoOp');so.textContent=parseFloat(S.saldo_op||0).toFixed(6);so.className='big '+(S.saldo_op>=0?'green':'red');let pv=document.getElementById('pnlVivo');pv.textContent=f6(S.pnl_vivo);pv.className='big '+(S.pnl_vivo>=0?'green':'red');let lo=document.getElementById('lucroObtido');lo.textContent=f6(S.pnl_liquido_acum);lo.className='big '+(S.pnl_liquido_acum>=0?'green':'red');document.getElementById('erroBox').innerHTML=S.erro?'<div class="erro">ERRO: '+S.erro+'</div>':'';document.getElementById('refbar').textContent='Ref: '+parseFloat(S.ref||0).toFixed(6)+' | Passo Ajustes: '+(S.settings.passo||0)+' | Qty: '+(S.settings.qty||0);document.getElementById('merc').innerHTML='Preco: '+parseFloat(S.price||0).toFixed(6)+' | Ref: '+parseFloat(S.ref||0).toFixed(6)+' | Fonte: '+S.fonte+' | ACTIVE = fixa, VIRTUAL = pendente, HEDGE = por mae, sempre';document.getElementById('contagem').textContent=S.orders.length+' ordens - base 2, hedge por mae, sempre, max 4';let sh=S.orders.filter(o=>o.lado==='SHORT').map(o=>ordHtml(o)).join('')||'-';let lo2=S.orders.filter(o=>o.lado==='LONG').map(o=>ordHtml(o)).join('')||'-';document.getElementById('shorts').innerHTML=sh;document.getElementById('longs').innerHTML=lo2;let btn=document.getElementById('mainBtn');btn.textContent=S.running?'PARAR ROBO':'INICIAR BOT';btn.className='btn '+(S.running?'btn-stop':'btn-start'); let longs=S.history.filter(x=>x.lado==='LONG'); let shorts=S.history.filter(x=>x.lado==='SHORT'); let sumL=longs.reduce((a,x)=>a+parseFloat(x.pnl_liquido||0),0); let sumS=shorts.reduce((a,x)=>a+parseFloat(x.pnl_liquido||0),0); let tot=sumL+sumS; document.getElementById('histResumo').innerHTML='<div class="small">Lucro Total</div><div class="big '+(tot>=0?'green':'red')+'">'+(tot>=0?'+':'')+tot.toFixed(6)+'</div><div style="font-size:13px">Long: '+(sumL>=0?'+':'')+sumL.toFixed(6)+'<br><b>'+longs.length+'</b></div><div style="font-size:13px">Short: '+(sumS>=0?'+':'')+sumS.toFixed(6)+'<br><b>'+shorts.length+'</b></div>'; document.getElementById('hist').innerHTML=S.history.map(x=>'<div class="histline"><b>'+x.lado+'</b> Qty '+parseFloat(x.qty||0)+'<br>'+parseFloat(x.entrada||0).toFixed(6)+' -> '+parseFloat(x.saida||0).toFixed(6)+'<br>'+(x.hora_abrir||'--')+' -> '+(x.hora_fechar||'--')+'<br>Lucro '+f6(x.pnl_liquido)+'</div>').join(''); drawChart(); if(!ajPreenchido){ajPreenchido=true;let sel=document.getElementById('f_moeda'); sel.innerHTML=MOEDAS.map(m=>'<option value="'+m+'">'+m+'</option>').join(''); document.getElementById('f_conta_tipo').value=S.settings.conta;document.getElementById('f_moeda').value=S.settings.moeda;document.getElementById('f_saldo_op').value=S.settings.saldo_op;document.getElementById('f_margem').value=S.settings.margem;document.getElementById('f_alav').value=S.settings.alav;document.getElementById('f_passo').value=S.settings.passo;document.getElementById('f_qty').value=S.settings.qty;document.getElementById('f_lucro').value=S.settings.lucro_op;}}
 async function toggle(){if(S.running){if(!confirm('PARAR = KILL: vai cancelar TODAS as limites e fechar TODAS as posicoes na Bybit. Confirmas?')) return; let r=await fetch('/api/toggle',{method:'POST'}); let d={}; try{d=await r.json();}catch(e){} if(!r.ok){alert('NAO PAROU - KILL incompleto: '+(d.erro||'erro')+' - Fecha manual na Bybit'); } ajPreenchido=false;load();return} if(!S.settings.passo || S.settings.passo<=0){alert('Define PASSO nos Ajustes antes de iniciar. BTC 40 | XRP 0.0020 - NAO PODE SER 0'); return} if(!S.settings.qty || S.settings.qty<=0){alert('Define QTY nos Ajustes antes de iniciar. BTC 0.001 | XRP 1 - NAO PODE SER 0'); return} if(S.settings.conta==='REAL'){if(!confirm('ATENCAO: Vais operar com DINHEIRO REAL na Bybit. O bot vai LIMPAR e arrancar limpo. Confirmas?')) return} let r=await fetch('/api/toggle',{method:'POST'}); let d={}; try{d=await r.json();}catch(e){} if(!r.ok){alert('NAO INICIOU: '+(d.erro||'erro desconhecido')); } ajPreenchido=false;load()}
 async function salvar(){let b={conta:document.getElementById('f_conta_tipo').value,moeda:document.getElementById('f_moeda').value,saldo_op:parseFloat(document.getElementById('f_saldo_op').value),saldo_op_limite:parseFloat(document.getElementById('f_saldo_op').value),margem:parseFloat(document.getElementById('f_margem').value),alav:parseFloat(document.getElementById('f_alav').value),passo:parseFloat(document.getElementById('f_passo').value),qty:parseFloat(document.getElementById('f_qty').value),lucro_op:parseFloat(document.getElementById('f_lucro').value)};if(!b.passo || b.passo<=0){alert('PASSO NAO PODE SER 0 - BTC 40 | XRP 0.0020');return} if(!b.qty || b.qty<=0){alert('QTY NAO PODE SER 0 - BTC 0.001 | XRP 1');return}await fetch('/api/settings',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(b)});alert('Guardado');ajPreenchido=false;load()}
 setInterval(load,500);load();
