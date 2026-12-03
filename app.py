@@ -22,7 +22,7 @@ app = Flask(__name__)
 
 MAKER_FEE = 0.0001
 TAKER_FEE = 0.00055
-PRICE_POLL_SECONDS = 0.5
+PRICE_POLL_SECONDS = 1.0
 TRAILING_ARM_FRACTION = 0.7
 TICK_FRACTION_OF_STEP = 0.01
 
@@ -80,6 +80,8 @@ def normalize_settings(raw):
     settings["target_profit"] = max(clean_float(raw.get("target_profit"), settings["target_profit"]), 0.0)
     settings["leverage"] = max(clean_int(raw.get("leverage"), settings["leverage"]), 1)
     mode = str(raw.get("mode", settings["mode"])).upper()
+    # BUG 2: o modo guardado e exatamente o modo recebido em Ajustes.
+    # Nunca e reescrito aqui nem noutro sitio sem passar por Guardar.
     settings["mode"] = "REAL" if mode == "REAL" else "PAPEL"
     symbol = str(raw.get("symbol", settings["symbol"])).strip() or settings["symbol"]
     settings["symbol"] = symbol
@@ -87,6 +89,26 @@ def normalize_settings(raw):
         clean_float(raw.get("initial_paper_balance"), settings["initial_paper_balance"]), 0.0
     )
     return settings
+
+
+def has_bybit_keys():
+    return bool(os.environ.get("BYBIT_API_KEY") and os.environ.get("BYBIT_API_SECRET"))
+
+
+def effective_mode():
+    # Modo efetivo: a escolha guardada em Ajustes, exceto quando e REAL
+    # sem chaves no Render. Nesse caso opera em PAPEL por seguranca,
+    # mas a escolha guardada (settings["mode"]) nao e apagada nem alterada.
+    saved = state["settings"]["mode"]
+    if saved == "REAL" and not has_bybit_keys():
+        return "PAPEL"
+    return saved
+
+
+def mode_warning():
+    if state["settings"]["mode"] == "REAL" and not has_bybit_keys():
+        return "Modo guardado: REAL. Sem BYBIT_API_KEY / BYBIT_API_SECRET no Render, a operar em PAPEL por seguranca."
+    return ""
 
 
 def make_exchange():
@@ -184,8 +206,13 @@ def pending_orders(side):
     return rows
 
 
-def count_side(side):
+def conta_por_lado(side):
+    # BUG 1: total por lado = PENDING + ACTIVE. Nunca so PENDING.
     return len([o for o in state["orders"] if o["side"] == side])
+
+
+def count_side(side):
+    return conta_por_lado(side)
 
 
 def build_grid(entry_price):
@@ -215,21 +242,34 @@ def new_pending(side, price):
     return order
 
 
-def spawn_replacement(side):
-    # Nasce 1 atras da ultima da fila, a passo da ultima. So 1 para repor.
+def nasce_nova(side):
+    # So nasce 1, e so se total (PENDING + ACTIVE) < QTD_POR_LADO.
+    # Quando uma ACTIVE esta aberta, total = QTD, logo nao nasce nada:
+    # fica 1 ACTIVE + (QTD - 1) PENDING. So nasce 1 quando a ACTIVE
+    # fechar, para voltar a ter QTD PENDING. Nunca 4 quando QTD = 3.
     settings = state["settings"]
     step = settings["step"]
-    if count_side(side) >= settings["orders_per_side"] + 1:
+    if conta_por_lado(side) >= settings["orders_per_side"]:
         return
     rows = [o for o in state["orders"] if o["side"] == side]
     if not rows:
+        base = state["entry_price"] if state["entry_price"] is not None else state["price"]
+        if base is None:
+            return
+        price = base + step if side == "LONG" else base - step
+        state["orders"].append(new_pending(side, price))
         return
+    # Nasce 1 atras da ultima da fila, a passo da ultima, para repor.
     if side == "LONG":
         last = max(o["price"] for o in rows)
         state["orders"].append(new_pending(side, last + step))
     else:
         last = min(o["price"] for o in rows)
         state["orders"].append(new_pending(side, last - step))
+
+
+def spawn_replacement(side):
+    nasce_nova(side)
 
 
 def follow_pending(price, previous_price):
@@ -307,7 +347,7 @@ def close_active(order, price, reason):
     target, trailing = trailing_prices(order, price)
     state["orders"] = [o for o in state["orders"] if o["id"] != order["id"]]
     state["realized_profit"] = round(state["realized_profit"] + profit, 6)
-    if settings["mode"] == "PAPEL":
+    if effective_mode() == "PAPEL":
         state["paper_balance"] = round(settings["initial_paper_balance"] + state["realized_profit"], 6)
     state["history"].insert(0, {
         "id": order["id"],
@@ -321,13 +361,17 @@ def close_active(order, price, reason):
         "reason": reason,
         "closed_at": time.strftime("%Y-%m-%d %H:%M:%S", time.localtime()),
     })
+    # A ACTIVE fechou: repoe 1 do mesmo lado para voltar a QTD PENDING.
+    # A troca da mais distante do lado oposto (abaixo) nao aumenta o total:
+    # fecha 1 e nasce 1 no lugar.
+    nasce_nova(order["side"])
     farthest_pending_close_on_opposite_close(order["side"], order["entry"])
     state["message"] = order["side"] + " fechada a mercado: " + reason
 
 
 def close_in_real(order, price):
     # Em REAL envia ordem MARKET. Em PAPEL simula.
-    if state["settings"]["mode"] != "REAL":
+    if effective_mode() != "REAL":
         return True
     exchange = make_exchange()
     if exchange is None:
@@ -364,7 +408,8 @@ def try_activate(price):
         nearest["status"] = "ACTIVE"
         nearest["entry"] = nearest["price"]
         nearest["best_price"] = nearest["price"]
-        spawn_replacement(side)
+        # BUG 1: quando uma ativa, nao nasce nada. Fica 1 ACTIVE + (QTD-1) PENDING.
+        # So nasce 1 quando a ACTIVE fechar (em close_active).
 
 
 def update_trailing_and_close(price):
@@ -417,10 +462,10 @@ def enforce_hard_cap():
     settings = state["settings"]
     for side in ("LONG", "SHORT"):
         rows = [o for o in state["orders"] if o["side"] == side]
-        if len(rows) <= settings["orders_per_side"] + 1:
+        if len(rows) <= settings["orders_per_side"]:
             continue
         pendings = pending_orders(side)
-        while len(rows) > settings["orders_per_side"] + 1 and pendings:
+        while len(rows) > settings["orders_per_side"] and pendings:
             farthest = pendings.pop()
             state["orders"] = [o for o in state["orders"] if o["id"] != farthest["id"]]
             rows = [o for o in state["orders"] if o["side"] == side]
@@ -465,7 +510,7 @@ def engine_loop():
 def public_state():
     settings = state["settings"]
     balance = state["paper_balance"]
-    if settings["mode"] == "REAL":
+    if effective_mode() == "REAL":
         real = real_available_balance(settings["symbol"])
         if real is not None:
             balance = real
@@ -477,6 +522,9 @@ def public_state():
         "entry_price": state["entry_price"],
         "message": state["message"],
         "settings": settings,
+        "saved_mode": settings["mode"],
+        "effective_mode": effective_mode(),
+        "mode_warning": mode_warning(),
         "balance": balance,
         "realized_profit": state["realized_profit"],
         "live_profit": state["live_profit"],
@@ -514,7 +562,7 @@ def api_start():
             time.sleep(PRICE_POLL_SECONDS)
         if price is None or price <= 0:
             return jsonify({"ok": False, "message": "Sem preco da Bybit. Tenta outra vez."}), 503
-        if state["settings"]["mode"] == "REAL":
+        if effective_mode() == "REAL":
             # Cancela limites BTC em REAL no INICIAR.
             try:
                 exchange = make_exchange()
@@ -552,9 +600,12 @@ def api_settings():
         with state_lock:
             merged = dict(state["settings"])
             merged.update(data)
+            # BUG 2: guarda exatamente o modo recebido em Ajustes.
+            # /api/state devolve esse modo guardado (settings.mode / saved_mode)
+            # e o modo efetivo. Nunca muda de modo sozinho sem Guardar.
             state["settings"] = normalize_settings(merged)
-            return jsonify({"ok": True, "settings": state["settings"]})
-    return jsonify(state["settings"])
+            return jsonify({"ok": True, "settings": state["settings"], "saved_mode": state["settings"]["mode"], "effective_mode": effective_mode(), "mode_warning": mode_warning()})
+    return jsonify({"settings": state["settings"], "saved_mode": state["settings"]["mode"], "effective_mode": effective_mode(), "mode_warning": mode_warning()})
 
 
 PAGE = r"""
@@ -577,7 +628,9 @@ PAGE = r"""
   .panel { display: none; }
   .panel.active { display: block; }
   .grid { display: grid; grid-template-columns: repeat(3, 1fr); gap: 14px; }
-  .card { background: #fff; border: 1px solid #e4e6ea; border-radius: 16px; padding: 16px; }
+  .card { background: #fff; border: 1px solid #e4e6ea; border-radius: 16px; padding: 16px; box-shadow: 0 2px 8px rgba(20,24,30,0.04); }
+  .warning { background: #fff7e6; border: 1px solid #f2d49b; color: #5f4a17; padding: 10px 14px; border-radius: 12px; margin-bottom: 14px; font-weight: 700; }
+  .warning:empty { display: none; }
   .label { color: #667085; font-size: 13px; }
   .big { font-size: 30px; font-weight: 800; margin-top: 6px; }
   .positive { color: #15803d; }
@@ -602,6 +655,7 @@ PAGE = r"""
 <header><h1>ND-SCALPING V6</h1><div class="sub" id="statusLine">A ligar ao preco vivo...</div></header>
 <main>
   <div class="message" id="message">Pronto.</div>
+  <div class="warning" id="modeWarning"></div>
   <div class="tabs">
     <button class="tab active" data-tab="dashboard">Dashboard</button>
     <button class="tab" data-tab="mercado">Mercado</button>
@@ -617,7 +671,7 @@ PAGE = r"""
       <div class="card"><div class="label">Preco vivo</div><div class="big" id="livePrice">--</div></div>
       <div class="card"><div class="label">Lucro obtido</div><div class="big" id="realized">--</div></div>
       <div class="card"><div class="label">Lucro vivo</div><div class="big" id="liveProfit">--</div></div>
-      <div class="card"><div class="label">Modo</div><div class="big" id="modeLabel">PAPEL</div></div>
+      <div class="card"><div class="label">Modo</div><div class="big" id="modeLabel">PAPEL</div><div class="label" id="savedModeLabel"></div></div>
     </div>
     <h2>Abertas</h2>
     <div class="card" id="openList">Sem ordens ACTIVE.</div>
@@ -643,11 +697,12 @@ PAGE = r"""
   <section class="panel" id="panel-ajustes">
     <div class="card">
       <div class="field"><label>Passo</label><input id="setStep" type="number" step="any"></div>
-      <div class="field"><label>Qtd por lado</label><input id="setCount" type="number" step="1"></div>
+      <div class="field"><label>Qtd por lado</label><input id="setCount" type="number" step="1" min="1"></div>
       <div class="field"><label>Qty</label><input id="setQty" type="number" step="any"></div>
       <div class="field"><label>Lucro meta (USDT)</label><input id="setTarget" type="number" step="any"></div>
       <div class="field"><label>Leverage</label><input id="setLeverage" type="number" step="1"></div>
       <div class="field"><label>Modo</label><select id="setMode"><option value="PAPEL">PAPEL</option><option value="REAL">REAL</option></select></div>
+      <div class="label" id="saveResult"></div>
       <button class="save" onclick="saveSettings()">Guardar Ajustes</button>
     </div>
   </section>
@@ -679,8 +734,10 @@ function render() {
   document.getElementById("livePrice").textContent = current.price ? Number(current.price).toFixed(2) : "--";
   document.getElementById("realized").textContent = money(current.realized_profit);
   document.getElementById("liveProfit").textContent = money(current.live_profit);
-  document.getElementById("modeLabel").textContent = current.settings.mode;
-  document.getElementById("openList").innerHTML = current.open.length ? current.open.map(function(o) { return "<div class=order><span>" + o.side + "</span><span>" + Number(o.entry).toFixed(2) + "</span></div>"; }).join("") : "Sem ordens ACTIVE.";
+  document.getElementById("modeLabel").textContent = current.effective_mode || current.settings.mode;
+  document.getElementById("savedModeLabel").textContent = "Guardado: " + (current.saved_mode || current.settings.mode);
+  document.getElementById("modeWarning").textContent = current.mode_warning || "";
+  document.getElementById("openList").innerHTML = current.open.length ? current.open.map(function(o) { return "<div class=order><span>" + o.side + " · " + o.status + "</span><span>" + Number(o.entry).toFixed(2) + "</span></div>"; }).join("") : "Sem ordens ACTIVE.";
   document.getElementById("longList").innerHTML = listSide("LONG");
   document.getElementById("shortList").innerHTML = listSide("SHORT");
   fillSettings();
@@ -690,21 +747,25 @@ function render() {
 function listSide(side) {
   const rows = current.orders.filter(function(o) { return o.side === side; });
   if (!rows.length) return "Sem ordens.";
-  return rows.map(function(o) { return "<div class=order><span>" + o.status + "</span><span>" + Number(o.price).toFixed(2) + "</span></div>"; }).join("");
+  return rows.map(function(o) { return "<div class=order><span>" + o.side + " · " + o.status + "</span><span>" + Number(o.price).toFixed(2) + "</span></div>"; }).join("");
 }
 function fillSettings() {
   const s = current.settings;
-  if (document.activeElement && document.activeElement.tagName === "INPUT") return;
+  if (document.activeElement && (document.activeElement.tagName === "INPUT" || document.activeElement.tagName === "SELECT")) return;
   document.getElementById("setStep").value = s.step;
   document.getElementById("setCount").value = s.orders_per_side;
   document.getElementById("setQty").value = s.qty;
   document.getElementById("setTarget").value = s.target_profit;
   document.getElementById("setLeverage").value = s.leverage;
-  document.getElementById("setMode").value = s.mode;
+  document.getElementById("setMode").value = current.saved_mode || s.mode;
 }
 async function saveSettings() {
   const body = { step: document.getElementById("setStep").value, orders_per_side: document.getElementById("setCount").value, qty: document.getElementById("setQty").value, target_profit: document.getElementById("setTarget").value, leverage: document.getElementById("setLeverage").value, mode: document.getElementById("setMode").value };
-  await fetch("/api/settings", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(body) });
+  const r = await fetch("/api/settings", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(body) });
+  let saved = body.mode;
+  try { const d = await r.json(); if (d && (d.saved_mode || (d.settings && d.settings.mode))) saved = d.saved_mode || d.settings.mode; } catch (e) {}
+  const el = document.getElementById("saveResult");
+  if (el) el.textContent = "Guardado: " + saved;
   await loadState();
 }
 async function startBot() { await fetch("/api/start", { method: "POST" }); await loadState(); }
