@@ -11,6 +11,29 @@
 # Fecha a mercado reduceOnly, para nunca abrir posicao contraria por engano.
 # No INICIAR, em REAL, aplica modo hedge e leverage.
 # Taxas por defeito: maker 0,02% e taker 0,055%. Em REAL le as taxas reais da conta.
+# CORRECAO PRINCIPAL - A SOLUCAO PARA OS 4 ERROS:
+# 1. UM SO PRECO: uma so variavel preco_atual. get_preco() e chamada
+#    UMA VEZ por volta do loop, o resultado e guardado em
+#    state["price"] / state["preco_atual"] e reutilizado em TUDO nessa
+#    volta: Dashboard, Mercado, ativar, fechar, trava. Ref = preco_atual.
+#    Nunca ler preco 2 vezes no mesmo loop. Nunca preco do Dashboard
+#    separado do Ref. Nunca verificar com preco atrasado.
+# 2. SEM DUPLICADO: antes de nascer, existe_ordem(lado, preco_entrada)
+#    verifica PENDING + ACTIVE do mesmo lado no mesmo preco. Se ja ha,
+#    nao nasce. limpa_duplicados() corre a cada volta: por lado + preco,
+#    mantem so uma e apaga as outras. Contagem = PENDING + ACTIVE.
+# 3. NUNCA LONG E SHORT NA MESMA ENTRADA: antes de nascer,
+#    existe_ordem_oposta(preco) verifica PENDING + ACTIVE do lado oposto
+#    naquele preco. Se tem, a nova nasce a 1 passo para longe:
+#    LONG nasce +passo, SHORT nasce -passo. Nunca cruzam, nunca mesmo preco.
+# 4. VERIFICAR ANTES DE MOVER - ordem exata em cada volta:
+#    1. Le preco_atual uma vez.
+#    2. Verifica ativar / fechar por atravessamento. Primeiro fecha,
+#       depois ativa, na mesma volta.
+#    3. Fecha e nasce a substituta, sem duplicado, sem mesmo preco do oposto.
+#    4. So depois move as pendentes, se o preco andou 1 passo inteiro
+#       contra elas. Se ficou ao meio, nao move.
+#    Nunca move antes de verificar.
 # REGRA NOVA - COMO ELAS ANDAM (ultimo_preco_referencia):
 # As ordens LONG e SHORT nunca se encontram no mesmo preco, nunca se cruzam.
 # As pendentes SO se movem se o preco andar 1 passo inteiro definido em Ajustes,
@@ -230,6 +253,7 @@ state = {
     "closing_only": False,
     "entry_price": None,
     "price": None,
+    "preco_atual": None,
     "previous_price": None,
     "last_reference_price": None,
     "last_price_at": None,
@@ -267,12 +291,21 @@ def public_price(symbol):
 
 
 def get_price():
+    # CORRECAO 1 - UM SO PRECO: get_preco() e a unica leitura do ticker.
+    # Chamada UMA VEZ por volta do loop (engine_tick). O valor devolvido
+    # e guardado como preco_atual e reutilizado em toda a volta.
     # Tenta sempre, mesmo parado. Nunca fica a 0.
     # Se a Bybit falhar, mantem o ultimo preco valido.
     price = public_price(state["settings"]["symbol"])
     if price is None:
         return state["price"]
     return price
+
+
+def get_preco():
+    # Nome usado no loop principal. Alias de get_price(): a mesma,
+    # unica leitura do ticker por volta. Nunca duas leituras no mesmo loop.
+    return get_price()
 
 
 def real_available_balance(symbol):
@@ -342,9 +375,86 @@ def count_side(side):
 
 
 def exists_at_price(side, price):
-    # Verifica duplicado antes de nascer: nunca duas no mesmo preco.
-    wanted = round_price(price)
-    return any(o["side"] == side and round_price(o["price"]) == wanted for o in state["orders"])
+    # Alias: delega para existe_ordem(), que verifica PENDING + ACTIVE.
+    return existe_ordem(side, price)
+
+
+def existe_ordem(lado, preco_entrada):
+    # CORRECAO 2 - SEM DUPLICADO: verifica PENDING + ACTIVE do mesmo lado.
+    # Uma ACTIVE guarda a entrada em entry e o preco original em price,
+    # por isso compara os dois campos. Se ja ha uma ordem nesse preco,
+    # a nova NAO nasce. Impede LONG 48276.30 3 vezes, SHORT 48076.30 3 vezes.
+    wanted = round_price(preco_entrada)
+    for o in state["orders"]:
+        if o["side"] != lado:
+            continue
+        if round_price(o["price"]) == wanted:
+            return True
+        if o.get("entry") is not None and round_price(o["entry"]) == wanted:
+            return True
+    return False
+
+
+def existe_ordem_oposta(preco):
+    # CORRECAO 3 - NUNCA LONG E SHORT NA MESMA ENTRADA: verifica se o
+    # lado oposto tem PENDING ou ACTIVE naquele preco (price ou entry).
+    wanted = round_price(preco)
+    for o in state["orders"]:
+        if round_price(o["price"]) == wanted:
+            return True
+        if o.get("entry") is not None and round_price(o["entry"]) == wanted:
+            return True
+    return False
+
+
+def existe_ordem_oposta_de_lado(lado, preco):
+    # Variante explicita: oposto de lado naquele preco.
+    oposto = "SHORT" if lado == "LONG" else "LONG"
+    wanted = round_price(preco)
+    for o in state["orders"]:
+        if o["side"] != oposto:
+            continue
+        if round_price(o["price"]) == wanted:
+            return True
+        if o.get("entry") is not None and round_price(o["entry"]) == wanted:
+            return True
+    return False
+
+
+def afasta_do_oposto(lado, preco):
+    # CORRECAO 3: se o oposto ja esta nesse preco, afasta 1 passo.
+    # LONG nasce +passo, SHORT nasce -passo. Repete ate nao colidir
+    # com o oposto nem com uma ordem do proprio lado. Nunca cruza.
+    step = state["settings"]["step"]
+    novo = round_price(preco)
+    for _ in range(20):
+        if not existe_ordem_oposta_de_lado(lado, novo) and not existe_ordem(lado, novo):
+            return novo
+        novo = round_price(novo + step) if lado == "LONG" else round_price(novo - step)
+    return novo
+
+
+def limpa_duplicados():
+    # CORRECAO 2: corre a cada volta do loop. Por lado + preco (PENDING
+    # usa price, ACTIVE usa entry), mantem so a primeira e apaga as outras.
+    # Depois, se LONG e SHORT ficarem no mesmo preco, afasta a SHORT
+    # 1 passo para baixo, para nunca haver mesma entrada nos dois lados.
+    vistos = set()
+    limpos = []
+    for o in state["orders"]:
+        chave = (o["side"], round_price(o["entry"]) if o["status"] == "ACTIVE" and o.get("entry") is not None else round_price(o["price"]))
+        if chave in vistos:
+            continue
+        vistos.add(chave)
+        limpos.append(o)
+    state["orders"] = limpos
+    step = state["settings"]["step"]
+    long_precos = {round_price(o["entry"]) if o["status"] == "ACTIVE" and o.get("entry") is not None else round_price(o["price"]) for o in state["orders"] if o["side"] == "LONG"}
+    for o in state["orders"]:
+        if o["side"] != "SHORT" or o["status"] != "PENDING":
+            continue
+        while round_price(o["price"]) in long_precos and not existe_ordem("SHORT", round_price(o["price"] - step)):
+            o["price"] = round_price(o["price"] - step)
 
 
 def crossed_activation(order, price):
@@ -407,7 +517,9 @@ def nasce_nova(side):
         if base is None:
             return
         price = base + step if side == "LONG" else base - step
-        if exists_at_price(side, price):
+        # CORRECAO 2 + 3: sem duplicado, sem mesmo preco do oposto.
+        price = afasta_do_oposto(side, price)
+        if existe_ordem(side, price):
             return
         state["orders"].append(new_pending(side, price))
         return
@@ -418,8 +530,10 @@ def nasce_nova(side):
     else:
         last = min(o["price"] for o in rows)
         price = round_price(last - step)
-    # Verifica duplicado antes de nascer: se ja existe nesse preco, nao nasce.
-    if exists_at_price(side, price):
+    # CORRECAO 2 + 3: se o oposto esta nesse preco, nasce 1 passo para
+    # longe (LONG +passo, SHORT -passo). Se o proprio lado ja tem, nao nasce.
+    price = afasta_do_oposto(side, price)
+    if existe_ordem(side, price):
         return
     state["orders"].append(new_pending(side, price))
 
@@ -473,6 +587,12 @@ def follow_pending(price):
     opposite_active = active_order("SHORT" if side == "LONG" else "LONG")
     for order in pendings:
         new_price = round_price(order["price"] + delta)
+        # CORRECAO 2 + 3, no movimento: nunca mover para um preco onde
+        # ja existe ordem do mesmo lado, nem para o preco do oposto.
+        if existe_ordem(side, new_price):
+            continue
+        if existe_ordem_oposta_de_lado(side, new_price):
+            continue
         # Nunca a menos de 1 passo da ativa do mesmo lado.
         if active is not None and active["entry"] is not None:
             if side == "LONG" and new_price < round_price(active["entry"] + step):
@@ -516,13 +636,11 @@ def farthest_pending_close_on_opposite_close(closed_side, closed_activation_pric
             new_price = max(new_price, round_price(active["entry"] + state["settings"]["step"]))
         else:
             new_price = min(new_price, round_price(active["entry"] - state["settings"]["step"]))
-    existing = {o["price"] for o in state["orders"] if o["side"] == opposite}
-    step = state["settings"]["step"]
-    while new_price in existing:
-        if opposite == "LONG":
-            new_price = round_price(new_price + step)
-        else:
-            new_price = round_price(new_price - step)
+    # CORRECAO 2 + 3: nasce exatamente onde a oposta ativou, mas se o
+    # oposto ou o proprio lado ja estiver la, afasta 1 passo para longe.
+    new_price = afasta_do_oposto(opposite, new_price)
+    if existe_ordem(opposite, new_price):
+        return
     state["orders"].append(new_pending(opposite, new_price))
 
 
@@ -680,11 +798,12 @@ def update_trailing_and_close(price):
 
 
 def check_crossing_cycle(price):
-    # Primeiro verifica ativar/fechar por atravessamento, so depois move.
+    # CORRECAO 4 - PASSO 2 e 3: primeiro fecha, depois ativa, na mesma
+    # volta, com o MESMO preco_atual. So depois (em engine_tick, passo 4)
+    # e que as pendentes movem. Nunca move antes de verificar.
     # Repete ate estabilizar, para um salto grande ativar, fechar e ativar
     # a seguinte nas mesmas circunstancias, sem duplicar e sem mover antes.
     for _ in range(10):
-        before = len(state["orders"])
         closed = update_trailing_and_close(price)
         activated = try_activate(price)
         if not closed and not activated:
@@ -729,12 +848,18 @@ def enforce_hard_cap():
 
 def engine_tick():
     with state_lock:
-        price = get_price()
-        if price is None:
+        # CORRECAO 4 - ORDEM EXATA, UMA SO LEITURA:
+        # 1. Le preco_atual UMA VEZ. Este valor e guardado e reutilizado
+        #    em toda a volta: Dashboard, Mercado, ativar, fechar, trava.
+        #    Ref = preco_atual. Nunca outra leitura nesta volta.
+        preco_atual = get_preco()
+        if preco_atual is None:
             return
+        price = preco_atual
         previous = state["price"]
         state["previous_price"] = previous
         state["price"] = price
+        state["preco_atual"] = preco_atual
         state["last_price_at"] = time.strftime("%H:%M:%S", time.localtime())
         state["price_history"].append({"t": state["last_price_at"], "price": price})
         state["price_history"] = state["price_history"][-240:]
@@ -746,12 +871,17 @@ def engine_tick():
             refresh_live_profit(price)
             check_target(price)
             return
-        # ORDEM CERTA: primeiro ativar/fechar por atravessamento, so depois
-        # mover o que sobrou. Nunca move antes de verificar.
-        check_crossing_cycle(price)
-        follow_pending(price)
+        # 2. Verifica fechar primeiro, depois ativar, por atravessamento,
+        #    com o mesmo preco_atual. 3. Fecha e nasce a substituta, sem
+        #    duplicado, sem mesmo preco do oposto (dentro de close_active /
+        #    nasce_nova / farthest...). 4. SO DEPOIS move as pendentes,
+        #    se o preco andou 1 passo inteiro contra elas.
+        limpa_duplicados()
+        check_crossing_cycle(preco_atual)
+        follow_pending(preco_atual)
         refresh_live_profit(price)
         enforce_hard_cap()
+        limpa_duplicados()
         check_target(price)
 
 
@@ -777,9 +907,11 @@ def public_state():
         "running": state["running"],
         "closing_only": state["closing_only"],
         "price": state["price"],
+        "preco_atual": state["price"],
         "entry_price": state["entry_price"],
         "last_reference_price": state.get("last_reference_price"),
-        "reference_price": state.get("last_reference_price"),
+        # Ref = preco_atual: Dashboard e Mercado usam o mesmo valor.
+        "reference_price": state["price"],
         "last_price_at": state["last_price_at"],
         "message": state["message"],
         "settings": settings,
@@ -819,7 +951,7 @@ def api_start():
         # Primeiro vai buscar preco, tenta 3 vezes, depois constroi grid.
         price = None
         for _ in range(3):
-            price = get_price()
+            price = get_preco()
             if price is not None and price > 0:
                 break
             time.sleep(PRICE_POLL_SECONDS)
@@ -1018,6 +1150,9 @@ async function loadState() {
 }
 function render() {
   if (!current) return;
+  // CORRECAO 1 no frontend: um so preco. preco_atual do /api/state
+  // e o mesmo valor do loop. Ref = preco_atual, em todo o lado.
+  current.price = current.preco_atual != null ? current.preco_atual : current.price;
   document.getElementById("message").textContent = current.message || "";
   var liveCls = profitClass(current.live_profit);
   document.getElementById("statusLine").innerHTML = "<span>Hora: <b>" + (current.last_price_at || "--") + "</b></span><span>Preco: <b>" + fmt(current.price) + "</b></span><span>Conta: <b>" + money(current.balance) + "</b></span><span>Operacao: <b>" + (current.running ? "A operar" : "Parado") + (current.closing_only ? " - FECHAR SO" : "") + "</b></span><span>P&amp;L vivo: <b class='live " + liveCls + "'>" + money(current.live_profit) + "</b></span>";
