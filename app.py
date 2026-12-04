@@ -1,9 +1,18 @@
-# ND-SCALPING V6 - Codigo Limpo
+# ND-SCALPING V6 - Codigo completo
 # Um unico ficheiro: app.py
 # Flask + ccxt + frontend no mesmo ficheiro. Pronto para o Render.
+# Start command no Render: python app.py
 # Regra central: nenhum preco fixo no codigo.
 # A entrada e o preco atual quando se carrega INICIAR.
 # Passo, numero de ordens por lado, qty, lucro meta e leverage vem de Ajustes.
+# Simbolo: BTC/USDT:USDT, futuros, nunca spot. Tick 0,1.
+# Grid flutuante. Todas PENDING, nao entram na Bybit.
+# So a ativa entra, a limite IOC, no milissegundo em que ativar, sem ordem esquecida.
+# Fecha a mercado reduceOnly, para nunca abrir posicao contraria por engano.
+# No INICIAR, em REAL, aplica modo hedge e leverage.
+# Taxas por defeito: maker 0,02% e taker 0,055%. Em REAL le as taxas reais da conta.
+# Trava: arma a 70% do passo, guarda melhor preco, recuou 1 tick (0,1) do melhor,
+# fecha a mercado no milissegundo, so se lucro liquido > 0 depois das taxas.
 
 import json
 import math
@@ -20,11 +29,13 @@ except Exception:
 
 app = Flask(__name__)
 
-MAKER_FEE = 0.0001
-TAKER_FEE = 0.00055
+MAKER_FEE_DEFAULT = 0.0002
+TAKER_FEE_DEFAULT = 0.00055
+TICK = 0.1
 PRICE_POLL_SECONDS = 1.0
 TRAILING_ARM_FRACTION = 0.7
-TICK_FRACTION_OF_STEP = 0.01
+BALANCE_CACHE_SECONDS = 5.0
+FEES_CACHE_SECONDS = 60.0
 
 
 DEFAULT_SETTINGS = {
@@ -34,7 +45,7 @@ DEFAULT_SETTINGS = {
     "target_profit": 10.0,
     "leverage": 10,
     "mode": "PAPEL",
-    "symbol": "BTC/USDT",
+    "symbol": "BTC/USDT:USDT",
     "initial_paper_balance": 1000.0,
 }
 
@@ -80,11 +91,12 @@ def normalize_settings(raw):
     settings["target_profit"] = max(clean_float(raw.get("target_profit"), settings["target_profit"]), 0.0)
     settings["leverage"] = max(clean_int(raw.get("leverage"), settings["leverage"]), 1)
     mode = str(raw.get("mode", settings["mode"])).upper()
-    # BUG 2: o modo guardado e exatamente o modo recebido em Ajustes.
+    # O modo guardado e exatamente o modo recebido em Ajustes.
     # Nunca e reescrito aqui nem noutro sitio sem passar por Guardar.
-    settings["mode"] = "REAL" if mode == "REAL" else "PAPEL"
-    symbol = str(raw.get("symbol", settings["symbol"])).strip() or settings["symbol"]
-    settings["symbol"] = symbol
+    # PAPEL / REAL / TESTE. TESTE comporta-se como PAPEL (simulado).
+    settings["mode"] = mode if mode in ("PAPEL", "REAL", "TESTE") else "PAPEL"
+    # Simbolo fixo: futuros BTC/USDT:USDT, nunca spot.
+    settings["symbol"] = DEFAULT_SETTINGS["symbol"]
     settings["initial_paper_balance"] = max(
         clean_float(raw.get("initial_paper_balance"), settings["initial_paper_balance"]), 0.0
     )
@@ -111,10 +123,76 @@ def mode_warning():
     return ""
 
 
+# Uma so ligacao a Bybit, criada uma vez e reutilizada.
+# Nunca recarregar mercados a cada segundo.
+_EXCHANGE = None
+_BALANCE_CACHE = {"value": None, "at": 0.0}
+_FEES_CACHE = {"maker": MAKER_FEE_DEFAULT, "taker": TAKER_FEE_DEFAULT, "at": 0.0}
+
+
 def make_exchange():
+    global _EXCHANGE
+    if _EXCHANGE is not None:
+        return _EXCHANGE
     if ccxt is None:
         return None
-    return ccxt.bybit({"enableRateLimit": True})
+    _EXCHANGE = ccxt.bybit({
+        "apiKey": os.environ.get("BYBIT_API_KEY", ""),
+        "secret": os.environ.get("BYBIT_API_SECRET", ""),
+        "enableRateLimit": True,
+        "options": {"defaultType": "swap"},
+    })
+    try:
+        _EXCHANGE.load_markets()
+    except Exception:
+        pass
+    return _EXCHANGE
+
+
+def get_exchange():
+    return make_exchange()
+
+
+def refresh_real_fees():
+    # Em REAL le as taxas reais da conta. Em PAPEL / TESTE usa o defeito.
+    # Nunca inventa taxas em REAL: se a leitura falhar, mantem o ultimo valor lido.
+    if effective_mode() != "REAL":
+        return _FEES_CACHE["maker"], _FEES_CACHE["taker"]
+    now = time.time()
+    if now - _FEES_CACHE["at"] < FEES_CACHE_SECONDS:
+        return _FEES_CACHE["maker"], _FEES_CACHE["taker"]
+    exchange = get_exchange()
+    if exchange is None:
+        return _FEES_CACHE["maker"], _FEES_CACHE["taker"]
+    try:
+        data = exchange.fetch_trading_fee(state["settings"]["symbol"])
+        maker = clean_float(data.get("maker"), _FEES_CACHE["maker"])
+        taker = clean_float(data.get("taker"), _FEES_CACHE["taker"])
+        if maker > 0:
+            _FEES_CACHE["maker"] = maker
+        if taker > 0:
+            _FEES_CACHE["taker"] = taker
+        _FEES_CACHE["at"] = now
+    except Exception:
+        try:
+            fees = exchange.fetch_trading_fees()
+            item = fees.get(state["settings"]["symbol"], {}) if isinstance(fees, dict) else {}
+            maker = clean_float(item.get("maker"), _FEES_CACHE["maker"])
+            taker = clean_float(item.get("taker"), _FEES_CACHE["taker"])
+            if maker > 0:
+                _FEES_CACHE["maker"] = maker
+            if taker > 0:
+                _FEES_CACHE["taker"] = taker
+            _FEES_CACHE["at"] = now
+        except Exception:
+            pass
+    return _FEES_CACHE["maker"], _FEES_CACHE["taker"]
+
+
+def current_fees():
+    if effective_mode() == "REAL":
+        return refresh_real_fees()
+    return MAKER_FEE_DEFAULT, TAKER_FEE_DEFAULT
 
 
 state = {
@@ -144,7 +222,7 @@ def next_order_id():
 
 
 def public_price(symbol):
-    exchange = make_exchange()
+    exchange = get_exchange()
     if exchange is None:
         return None
     try:
@@ -167,27 +245,44 @@ def get_price():
 
 
 def real_available_balance(symbol):
-    exchange = make_exchange()
+    # Saldo REAL em cache 5s.
+    now = time.time()
+    if _BALANCE_CACHE["value"] is not None and now - _BALANCE_CACHE["at"] < BALANCE_CACHE_SECONDS:
+        return _BALANCE_CACHE["value"]
+    exchange = get_exchange()
     if exchange is None:
         return None
     try:
         balance = exchange.fetch_balance()
         usdt = balance.get("USDT", {})
         free = clean_float(usdt.get("free"), 0.0)
+        _BALANCE_CACHE["value"] = free
+        _BALANCE_CACHE["at"] = now
         return free
     except Exception:
         return None
 
 
 def round_price(price):
-    return round(float(price), 2)
+    # Tick 0,1.
+    return round(round(float(price) / TICK) * TICK, 1)
 
 
 def net_profit(entry, exit_price, side, qty):
+    maker_fee, taker_fee = current_fees()
     gross = (exit_price - entry) * qty if side == "LONG" else (entry - exit_price) * qty
-    entry_fee = abs(entry) * qty * MAKER_FEE
-    exit_fee = abs(exit_price) * qty * TAKER_FEE
+    entry_fee = abs(entry) * qty * maker_fee
+    exit_fee = abs(exit_price) * qty * taker_fee
     return gross - entry_fee - exit_fee
+
+
+def breakeven_move(entry, qty):
+    # Ponto de equilibrio: cerca de preco x 0,075% (taxas maker + taker).
+    # Serve so para explicar porque e que a trava espera: nunca fecha no negativo.
+    maker_fee, taker_fee = current_fees()
+    if qty <= 0:
+        return 0.0
+    return abs(entry) * (maker_fee + taker_fee)
 
 
 def active_order(side):
@@ -273,27 +368,50 @@ def spawn_replacement(side):
 
 
 def follow_pending(price, previous_price):
-    # Preco sobe: LONG esperam, SHORT seguem a subir.
-    # Preco desce: SHORT esperam, LONG seguem a descer.
-    # As pendentes nunca mudam o preco sozinhas: seguem o preco atual a passo.
+    # Regra de direcao, sem ativa na direcao:
+    # preco sobe: LONG esperam paradas, SHORT seguem a subir.
+    # preco desce: SHORT esperam paradas, LONG seguem a descer.
+    # Com ativa a sangrar na direcao: a pendente dessa direcao nao ativa,
+    # fica a seguir o preco em saltos de 1 passo ate a ativa fechar.
+    # As pendentes movem-se SO em saltos de 1 passo inteiro, nunca a cada tick.
+    # Nunca a menos de 1 passo da ativa, nunca no mesmo ponto da ativa.
     if previous_price is None or price == previous_price:
         return
     settings = state["settings"]
     step = settings["step"]
-    if price > previous_price:
-        shorts = pending_orders("SHORT")
-        for index, order in enumerate(shorts):
-            order["price"] = round_price(price - step * (index + 1))
-    else:
-        longs = pending_orders("LONG")
-        for index, order in enumerate(longs):
-            order["price"] = round_price(price + step * (index + 1))
+    for side in ("LONG", "SHORT"):
+        has_active = active_order(side) is not None
+        if not has_active:
+            if side == "LONG" and price > previous_price:
+                continue
+            if side == "SHORT" and price < previous_price:
+                continue
+        pendings = pending_orders(side)
+        active = active_order(side)
+        for index, order in enumerate(pendings):
+            desired = round_price(price + step * (index + 1)) if side == "LONG" else round_price(price - step * (index + 1))
+            diff = desired - order["price"]
+            if abs(diff) < step:
+                continue
+            jumps = int(abs(diff) // step)
+            if jumps < 1:
+                continue
+            new_price = round_price(order["price"] + jumps * step if diff > 0 else order["price"] - jumps * step)
+            if active is not None and active["entry"] is not None:
+                if side == "LONG":
+                    new_price = max(new_price, round_price(active["entry"] + step))
+                else:
+                    new_price = min(new_price, round_price(active["entry"] - step))
+            order["price"] = round_price(new_price)
 
 
 def farthest_pending_close_on_opposite_close(closed_side, closed_activation_price):
     # Quando a SHORT fecha, a LONG mais distante fecha e nasce onde a SHORT ativou.
     # Enquanto a SHORT esta ativa e nao fechou, a LONG distante espera, nao fecha.
     # O mesmo ao contrario para a SHORT distante quando a LONG fecha.
+    # Se o ponto onde nasceu ficaria no mesmo ponto da ativa ou a menos de
+    # 1 passo dela, nasce a 1 passo da ativa, nunca no mesmo ponto.
+    # Fica sempre a passo da sangrar e a passo da ativa oposta.
     opposite = "LONG" if closed_side == "SHORT" else "SHORT"
     pendings = pending_orders(opposite)
     if not pendings:
@@ -301,6 +419,12 @@ def farthest_pending_close_on_opposite_close(closed_side, closed_activation_pric
     farthest = pendings[-1]
     state["orders"] = [o for o in state["orders"] if o["id"] != farthest["id"]]
     new_price = round_price(closed_activation_price)
+    active = active_order(opposite)
+    if active is not None and active["entry"] is not None:
+        if opposite == "LONG":
+            new_price = max(new_price, round_price(active["entry"] + state["settings"]["step"]))
+        else:
+            new_price = min(new_price, round_price(active["entry"] - state["settings"]["step"]))
     existing = {o["price"] for o in state["orders"] if o["side"] == opposite}
     step = state["settings"]["step"]
     while new_price in existing:
@@ -324,8 +448,7 @@ def trailing_prices(order, price):
             order["trailing_armed"] = True
             order["best_price"] = price if order["best_price"] is None else max(order["best_price"], price)
         if order["trailing_armed"] and order["best_price"] is not None:
-            tick = step * TICK_FRACTION_OF_STEP
-            trailing = order["best_price"] - tick
+            trailing = round_price(order["best_price"] - TICK)
             return target, trailing
     else:
         target = entry - step
@@ -334,8 +457,7 @@ def trailing_prices(order, price):
             order["trailing_armed"] = True
             order["best_price"] = price if order["best_price"] is None else min(order["best_price"], price)
         if order["trailing_armed"] and order["best_price"] is not None:
-            tick = step * TICK_FRACTION_OF_STEP
-            trailing = order["best_price"] + tick
+            trailing = round_price(order["best_price"] + TICK)
             return target, trailing
     return target, None
 
@@ -347,7 +469,7 @@ def close_active(order, price, reason):
     target, trailing = trailing_prices(order, price)
     state["orders"] = [o for o in state["orders"] if o["id"] != order["id"]]
     state["realized_profit"] = round(state["realized_profit"] + profit, 6)
-    if effective_mode() == "PAPEL":
+    if effective_mode() in ("PAPEL", "TESTE"):
         state["paper_balance"] = round(settings["initial_paper_balance"] + state["realized_profit"], 6)
     state["history"].insert(0, {
         "id": order["id"],
@@ -370,21 +492,39 @@ def close_active(order, price, reason):
 
 
 def close_in_real(order, price):
-    # Em REAL envia ordem MARKET. Em PAPEL simula.
+    # Em REAL fecha a mercado reduceOnly. Em PAPEL / TESTE simula.
     if effective_mode() != "REAL":
         return True
-    exchange = make_exchange()
+    exchange = get_exchange()
     if exchange is None:
         return False
     try:
         side = "sell" if order["side"] == "LONG" else "buy"
-        exchange.create_market_order(state["settings"]["symbol"], side, order["qty"])
+        exchange.create_market_order(state["settings"]["symbol"], side, order["qty"], {"reduceOnly": True})
+        return True
+    except Exception:
+        return False
+
+
+def open_in_real(order, price):
+    # So a ativa entra, a limite IOC, no milissegundo em que ativar, sem ordem esquecida.
+    # Em PAPEL / TESTE simula a entrada.
+    if effective_mode() != "REAL":
+        return True
+    exchange = get_exchange()
+    if exchange is None:
+        return False
+    try:
+        side = "buy" if order["side"] == "LONG" else "sell"
+        exchange.create_limit_order(state["settings"]["symbol"], side, order["qty"], round_price(price), {"timeInForce": "IOC", "reduceOnly": False})
         return True
     except Exception:
         return False
 
 
 def try_activate(price):
+    if state["closing_only"]:
+        return
     settings = state["settings"]
     for side in ("LONG", "SHORT"):
         pendings = pending_orders(side)
@@ -396,19 +536,16 @@ def try_activate(price):
             continue
         existing = active_order(side)
         if existing is not None:
-            # Trava por direcao: maximo 1 ACTIVE LONG + 1 ACTIVE SHORT.
-            # Se a anterior ainda esta aberta, fecha a anterior na hora nesse preco
-            # com lucro liquido > 0, so depois ativa a seguinte.
-            profit = net_profit(existing["entry"], price, side, existing["qty"])
-            if profit <= 0:
-                continue
-            if not close_in_real(existing, price):
-                continue
-            close_active(existing, price, "Nova ativacao na mesma direcao")
+            # Nunca duas ativas na mesma direcao. Se ha uma ativa a sangrar,
+            # nenhuma outra dessa direcao ativa ao toque: fica pendente a seguir
+            # o preco em saltos ate a sangrar fechar.
+            continue
+        if not open_in_real(nearest, price):
+            continue
         nearest["status"] = "ACTIVE"
         nearest["entry"] = nearest["price"]
         nearest["best_price"] = nearest["price"]
-        # BUG 1: quando uma ativa, nao nasce nada. Fica 1 ACTIVE + (QTD-1) PENDING.
+        # Quando uma ativa, nao nasce nada. Fica 1 ACTIVE + (QTD-1) PENDING.
         # So nasce 1 quando a ACTIVE fechar (em close_active).
 
 
@@ -515,16 +652,20 @@ def public_state():
         if real is not None:
             balance = real
     total = round(state["realized_profit"] + state["live_profit"], 6)
+    maker_fee, taker_fee = current_fees()
     return {
         "running": state["running"],
         "closing_only": state["closing_only"],
         "price": state["price"],
         "entry_price": state["entry_price"],
+        "last_price_at": state["last_price_at"],
         "message": state["message"],
         "settings": settings,
         "saved_mode": settings["mode"],
         "effective_mode": effective_mode(),
         "mode_warning": mode_warning(),
+        "maker_fee": maker_fee,
+        "taker_fee": taker_fee,
         "balance": balance,
         "realized_profit": state["realized_profit"],
         "live_profit": state["live_profit"],
@@ -563,10 +704,18 @@ def api_start():
         if price is None or price <= 0:
             return jsonify({"ok": False, "message": "Sem preco da Bybit. Tenta outra vez."}), 503
         if effective_mode() == "REAL":
-            # Cancela limites BTC em REAL no INICIAR.
+            # No INICIAR, em REAL: aplica modo hedge e leverage, cancela limites BTC.
             try:
-                exchange = make_exchange()
+                exchange = get_exchange()
                 if exchange is not None:
+                    try:
+                        exchange.set_position_mode(True, state["settings"]["symbol"])
+                    except Exception:
+                        pass
+                    try:
+                        exchange.set_leverage(state["settings"]["leverage"], state["settings"]["symbol"])
+                    except Exception:
+                        pass
                     exchange.cancel_all_orders(state["settings"]["symbol"])
             except Exception:
                 pass
@@ -589,7 +738,9 @@ def api_stop():
     with state_lock:
         state["running"] = False
         state["closing_only"] = False
-        state["message"] = "Parado."
+        # PARAR nao fecha posicoes abertas na Bybit: deixa as ativas como estao,
+        # para nao fechar no negativo.
+        state["message"] = "Parado. Ativas na Bybit ficam como estao."
         return jsonify({"ok": True, "message": "Parado."})
 
 
@@ -600,7 +751,7 @@ def api_settings():
         with state_lock:
             merged = dict(state["settings"])
             merged.update(data)
-            # BUG 2: guarda exatamente o modo recebido em Ajustes.
+            # Guarda exatamente o modo recebido em Ajustes.
             # /api/state devolve esse modo guardado (settings.mode / saved_mode)
             # e o modo efetivo. Nunca muda de modo sozinho sem Guardar.
             state["settings"] = normalize_settings(merged)
@@ -617,38 +768,46 @@ PAGE = r"""
 <title>ND-SCALPING V6</title>
 <style>
   * { box-sizing: border-box; }
-  body { margin: 0; background: #f6f7f9; color: #17191d; font-family: Arial, sans-serif; }
-  header { background: #fff; border-bottom: 1px solid #e4e6ea; padding: 18px 20px; }
-  h1 { margin: 0; font-size: 24px; }
-  .sub { color: #667085; margin-top: 4px; }
-  main { max-width: 1180px; margin: 0 auto; padding: 18px; }
-  .tabs { display: flex; gap: 8px; flex-wrap: wrap; margin-bottom: 16px; }
-  .tab { border: 1px solid #d8dce2; background: #fff; padding: 10px 16px; border-radius: 999px; cursor: pointer; font-weight: 700; }
-  .tab.active { background: #17191d; color: #fff; }
+  body { margin: 0; background: #0a0a0a; color: #fff; font-family: Arial, sans-serif; }
+  header { background: #0a0a0a; border-bottom: 1px solid #262626; padding: 16px 18px 12px; display: flex; justify-content: space-between; gap: 12px; align-items: center; flex-wrap: wrap; }
+  h1 { margin: 0; font-size: 26px; color: #00e676; letter-spacing: .02em; }
+  .pills { display: flex; gap: 8px; flex-wrap: wrap; }
+  .pill { border: 1px solid #333; border-radius: 999px; padding: 7px 12px; font-size: 13px; font-weight: 800; color: #e5e5e5; background: #141414; }
+  .status { display: flex; gap: 16px; flex-wrap: wrap; padding: 12px 18px; border-bottom: 1px solid #262626; font-size: 14px; color: #cfcfcf; }
+  .status b { color: #fff; }
+  main { max-width: 1180px; margin: 0 auto; padding: 16px 18px 100px; }
+  .tabs { position: fixed; left: 0; right: 0; bottom: 0; display: flex; gap: 6px; padding: 10px 12px calc(10px + env(safe-area-inset-bottom)); background: #0a0a0a; border-top: 1px solid #262626; z-index: 20; }
+  .tab { border: 1px solid #2a2a2a; background: #141414; color: #cfcfcf; padding: 12px 10px; border-radius: 12px; cursor: pointer; font-weight: 800; flex: 1; }
+  .tab.active { background: #00e676; color: #000; border-color: #00e676; }
   .panel { display: none; }
   .panel.active { display: block; }
-  .grid { display: grid; grid-template-columns: repeat(3, 1fr); gap: 14px; }
-  .card { background: #fff; border: 1px solid #e4e6ea; border-radius: 16px; padding: 16px; box-shadow: 0 2px 8px rgba(20,24,30,0.04); }
-  .warning { background: #fff7e6; border: 1px solid #f2d49b; color: #5f4a17; padding: 10px 14px; border-radius: 12px; margin-bottom: 14px; font-weight: 700; }
+  .grid { display: grid; grid-template-columns: repeat(3, 1fr); gap: 12px; }
+  .card { background: #141414; border: 1px solid #262626; border-radius: 16px; padding: 16px; }
+  .warning { background: #2a2100; border: 1px solid #f2d49b; color: #ffe08a; padding: 10px 14px; border-radius: 12px; margin-bottom: 14px; font-weight: 700; }
   .warning:empty { display: none; }
-  .label { color: #667085; font-size: 13px; }
+  .label { color: #a8adb4; font-size: 13px; }
   .big { font-size: 30px; font-weight: 800; margin-top: 6px; }
-  .positive { color: #15803d; }
-  .negative { color: #b42318; }
+  .positive { color: #00e676; }
+  .negative { color: #ff5252; }
   .actions { display: flex; gap: 10px; margin: 16px 0; }
   button { border: 0; border-radius: 12px; padding: 13px 18px; font-weight: 800; cursor: pointer; }
-  .start { background: #15803d; color: #fff; flex: 1; }
-  .stop { background: #b42318; color: #fff; flex: 1; }
-  .save { background: #17191d; color: #fff; }
-  canvas { width: 100%; height: 380px; background: #fff; border: 1px solid #e4e6ea; border-radius: 16px; }
+  .bigbtn { width: 100%; min-height: 64px; font-size: 20px; letter-spacing: .06em; }
+  .start { background: #00e676; color: #000; }
+  .stop { background: #ff1744; color: #fff; }
+  .save { background: #00e676; color: #000; width: 100%; }
+  canvas { width: 100%; height: 380px; background: #0f0f0f; border: 1px solid #262626; border-radius: 16px; }
   .market { display: grid; grid-template-columns: 1fr 1fr; gap: 14px; margin-top: 14px; }
-  .order { display: flex; justify-content: space-between; padding: 10px 0; border-bottom: 1px solid #eef0f3; }
+  .market h2 { margin-top: 0; }
+  .short h2 { color: #ff5252; }
+  .long h2 { color: #00e676; }
+  .order { display: flex; justify-content: space-between; gap: 10px; padding: 10px 0; border-bottom: 1px solid #262626; }
+  .order small { color: #a8adb4; }
   .field { display: grid; gap: 6px; margin-bottom: 12px; }
-  input, select { padding: 12px; border: 1px solid #d8dce2; border-radius: 10px; font-size: 16px; width: 100%; }
-  table { width: 100%; border-collapse: collapse; }
-  th, td { text-align: left; padding: 10px 6px; border-bottom: 1px solid #eef0f3; font-size: 14px; }
-  .message { background: #fff7e6; border: 1px solid #f2d49b; padding: 12px 14px; border-radius: 12px; margin-bottom: 14px; }
-  @media (max-width: 700px) { .grid, .market { grid-template-columns: 1fr; } }
+  input, select { padding: 12px; border: 1px solid #333; border-radius: 10px; font-size: 16px; width: 100%; background: #0a0a0a; color: #fff; }
+  .message { background: #141414; border: 1px solid #262626; padding: 12px 14px; border-radius: 12px; margin-bottom: 14px; color: #e5e5e5; }
+  .histrow { padding: 12px 0; border-bottom: 1px solid #262626; }
+  .histrow small { color: #a8adb4; }
+  @media (max-width: 700px) { .grid { grid-template-columns: 1fr; } .market { grid-template-columns: 1fr; } }
 </style>
 </head>
 <body>
