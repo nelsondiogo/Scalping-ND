@@ -30,6 +30,19 @@
 # nesse preco. Depois guarda melhor preco, reverteu 1 tick (0,1) do melhor,
 # fecha a mercado. So fica a sangrar a ordem que nunca chegou a
 # lucro - taxas >= 0 antes de reverter.
+# ATIVAR E FECHAR POR ATRAVESSAMENTO, NAO POR IGUALDADE EXATA:
+# LONG ativa se preco >= preco da ordem; fecha se preco >= alvo.
+# SHORT ativa se preco <= preco da ordem; fecha se preco <= alvo.
+# Primeiro verifica ativar/fechar por atravessamento, so depois move o
+# que sobrou. Nunca move antes de verificar. Nunca duplica: quando ativa,
+# a pendente passa a ativa, nao nasce outra igual. Antes de nascer,
+# verifica se ja existe ordem naquele preco.
+# TRAVA RIGIDA: assim que lucro - taxas >= 0, arma na hora. Depois de
+# armada, segue o preco: atualiza melhor_preco a cada tick em lucro
+# liquido e fecha a mercado quando preco <= melhor - tick (LONG) ou
+# preco >= melhor + tick (SHORT). So sangra quem nunca chegou a >= 0.
+# CICLO: infinito ate a meta; na meta, FECHAR SO, sem ativar, ate as
+# ativas fecharem, e ai para sozinho.
 
 import json
 import math
@@ -328,6 +341,30 @@ def count_side(side):
     return conta_por_lado(side)
 
 
+def exists_at_price(side, price):
+    # Verifica duplicado antes de nascer: nunca duas no mesmo preco.
+    wanted = round_price(price)
+    return any(o["side"] == side and round_price(o["price"]) == wanted for o in state["orders"])
+
+
+def crossed_activation(order, price):
+    # Ativacao por atravessamento, nao por igualdade exata.
+    if order["side"] == "LONG":
+        return price >= order["price"]
+    return price <= order["price"]
+
+
+def crossed_target(order, price):
+    # Fecho por atravessamento do alvo: LONG >= entrada + passo,
+    # SHORT <= entrada - passo. O alvo vem de Ajustes (passo), nunca fixo.
+    if order["entry"] is None:
+        return False
+    step = state["settings"]["step"]
+    if order["side"] == "LONG":
+        return price >= round_price(order["entry"] + step)
+    return price <= round_price(order["entry"] - step)
+
+
 def build_grid(entry_price):
     settings = state["settings"]
     step = settings["step"]
@@ -370,15 +407,21 @@ def nasce_nova(side):
         if base is None:
             return
         price = base + step if side == "LONG" else base - step
+        if exists_at_price(side, price):
+            return
         state["orders"].append(new_pending(side, price))
         return
     # Nasce 1 atras da ultima da fila, a passo da ultima, para repor.
     if side == "LONG":
         last = max(o["price"] for o in rows)
-        state["orders"].append(new_pending(side, last + step))
+        price = round_price(last + step)
     else:
         last = min(o["price"] for o in rows)
-        state["orders"].append(new_pending(side, last - step))
+        price = round_price(last - step)
+    # Verifica duplicado antes de nascer: se ja existe nesse preco, nao nasce.
+    if exists_at_price(side, price):
+        return
+    state["orders"].append(new_pending(side, price))
 
 
 def spawn_replacement(side):
@@ -572,19 +615,21 @@ def open_in_real(order, price):
 
 def try_activate(price):
     if state["closing_only"]:
-        return
+        return False
     settings = state["settings"]
     # Maximo 3 ativas no total. Na pratica, nunca duas na mesma direcao,
     # logo o teto de 3 nunca e ultrapassado por duplicado.
     total_active = len([o for o in state["orders"] if o["status"] == "ACTIVE"])
     if total_active >= MAX_ACTIVE_TOTAL:
-        return
+        return False
+    activated_any = False
     for side in ("LONG", "SHORT"):
         pendings = pending_orders(side)
         if not pendings:
             continue
         nearest = pendings[0]
-        reached = price >= nearest["price"] if side == "LONG" else price <= nearest["price"]
+        # Ativar por atravessamento: LONG preco >= ordem, SHORT preco <= ordem.
+        reached = crossed_activation(nearest, price)
         if not reached:
             continue
         existing = active_order(side)
@@ -598,14 +643,20 @@ def try_activate(price):
         nearest["status"] = "ACTIVE"
         nearest["entry"] = nearest["price"]
         nearest["best_price"] = nearest["price"]
+        activated_any = True
         # Quando uma ativa, nao nasce nada. Fica 1 ACTIVE + (QTD-1) PENDING.
         # So nasce 1 quando a ACTIVE fechar (em close_active).
+    return activated_any
 
 
 def update_trailing_and_close(price):
+    # PRIMEIRO: verificar fechar por atravessamento / trava, antes de mover.
     # Trava: arma quando lucro - taxas >= 0. Depois de armada, guarda melhor preco,
-    # recuou 1 tick do melhor, fecha a mercado no milissegundo.
+    # segue o preco a cada tick em lucro liquido, e se recuou 1 tick do melhor,
+    # fecha a mercado no milissegundo. Se atravessou o alvo, a trava ja esta
+    # armada e segue o preco; o fecho acontece na reversao de 1 tick, com lucro.
     # So fecha se lucro liquido > 0 depois das taxas. Nunca fecha no negativo.
+    changed = False
     for side in ("LONG", "SHORT"):
         order = active_order(side)
         if order is None:
@@ -624,6 +675,21 @@ def update_trailing_and_close(price):
             if profit > 0:
                 if close_in_real(order, price):
                     close_active(order, price, "Trava")
+                    changed = True
+    return changed
+
+
+def check_crossing_cycle(price):
+    # Primeiro verifica ativar/fechar por atravessamento, so depois move.
+    # Repete ate estabilizar, para um salto grande ativar, fechar e ativar
+    # a seguinte nas mesmas circunstancias, sem duplicar e sem mover antes.
+    for _ in range(10):
+        before = len(state["orders"])
+        closed = update_trailing_and_close(price)
+        activated = try_activate(price)
+        if not closed and not activated:
+            return
+        # Se fechou, a proxima volta ja pode ativar a seguinte atravessada.
 
 
 def refresh_live_profit(price):
@@ -680,9 +746,10 @@ def engine_tick():
             refresh_live_profit(price)
             check_target(price)
             return
+        # ORDEM CERTA: primeiro ativar/fechar por atravessamento, so depois
+        # mover o que sobrou. Nunca move antes de verificar.
+        check_crossing_cycle(price)
         follow_pending(price)
-        update_trailing_and_close(price)
-        try_activate(price)
         refresh_live_profit(price)
         enforce_hard_cap()
         check_target(price)
@@ -1081,7 +1148,6 @@ function drawChart() {
 setInterval(loadState, 500);
 loadState();
 </script>
-<\/script>
 </body>
 </html>
 """
