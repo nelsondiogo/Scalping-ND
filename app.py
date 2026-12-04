@@ -11,8 +11,25 @@
 # Fecha a mercado reduceOnly, para nunca abrir posicao contraria por engano.
 # No INICIAR, em REAL, aplica modo hedge e leverage.
 # Taxas por defeito: maker 0,02% e taker 0,055%. Em REAL le as taxas reais da conta.
-# Trava: arma a 70% do passo, guarda melhor preco, recuou 1 tick (0,1) do melhor,
-# fecha a mercado no milissegundo, so se lucro liquido > 0 depois das taxas.
+# REGRA NOVA - COMO ELAS ANDAM (ultimo_preco_referencia):
+# As ordens LONG e SHORT nunca se encontram no mesmo preco, nunca se cruzam.
+# As pendentes SO se movem se o preco andar 1 passo inteiro definido em Ajustes,
+# contra elas. Nunca a cada tick, nunca por movimento parcial.
+# Explicacao com exemplos (nunca no codigo): preco na referencia, LONG acima.
+# Preco desce menos de 1 passo -> LONG nao movem. Preco desce 1 passo inteiro
+# -> LONG movem 1 passo inteiro, ponto. Se subir, a LONG espera ser ativa
+# nesse preco, a SHORT espera. Se o preco ficar ao meio das duas, nao movem.
+# Implementacao: guarda ultimo_preco_referencia. So move pendentes quando
+# abs(preco - ultimo_preco_referencia) >= passo. Quando move, move 1 passo
+# inteiro e atualiza referencia += passo ou referencia -= passo. Se o preco
+# ficou no meio, nao move. Se andou menos que 1 passo, nao move. Depois
+# desse movimento, as pendentes seguem passo a passo, alinhadas a sangrar,
+# sem pular. Depois de uma ordem ativar, a oposta fica sempre a 1 passo
+# da ativa oposta.
+# Trava: bot calcula lucro - taxas. Se >= 0, trava arma. Ordem permanece
+# nesse preco. Depois guarda melhor preco, reverteu 1 tick (0,1) do melhor,
+# fecha a mercado. So fica a sangrar a ordem que nunca chegou a
+# lucro - taxas >= 0 antes de reverter.
 
 import json
 import math
@@ -33,9 +50,9 @@ MAKER_FEE_DEFAULT = 0.0002
 TAKER_FEE_DEFAULT = 0.00055
 TICK = 0.1
 PRICE_POLL_SECONDS = 1.0
-TRAILING_ARM_FRACTION = 0.7
 BALANCE_CACHE_SECONDS = 5.0
 FEES_CACHE_SECONDS = 60.0
+MAX_ACTIVE_TOTAL = 3
 
 
 DEFAULT_SETTINGS = {
@@ -201,6 +218,7 @@ state = {
     "entry_price": None,
     "price": None,
     "previous_price": None,
+    "last_reference_price": None,
     "last_price_at": None,
     "message": "Pronto. Carrega INICIAR para construir o grid ao preco atual.",
     "settings": normalize_settings({}),
@@ -367,42 +385,72 @@ def spawn_replacement(side):
     nasce_nova(side)
 
 
-def follow_pending(price, previous_price):
-    # Regra de direcao, sem ativa na direcao:
-    # preco sobe: LONG esperam paradas, SHORT seguem a subir.
-    # preco desce: SHORT esperam paradas, LONG seguem a descer.
-    # Com ativa a sangrar na direcao: a pendente dessa direcao nao ativa,
-    # fica a seguir o preco em saltos de 1 passo ate a ativa fechar.
-    # As pendentes movem-se SO em saltos de 1 passo inteiro, nunca a cada tick.
-    # Nunca a menos de 1 passo da ativa, nunca no mesmo ponto da ativa.
-    if previous_price is None or price == previous_price:
+def follow_pending(price):
+    # REGRA NOVA - ultimo_preco_referencia. So move 1 passo inteiro por tick.
+    # Se abs(preco - referencia) < passo: preco ficou no meio / andou menos
+    # que 1 passo -> NADA se move, referencia nao muda. O parcial acumula:
+    # so quando o total desde a referencia chega a 1 passo e que move.
+    # Se preco desceu >= 1 passo desde a referencia: LONG seguem 1 passo
+    # para baixo, SHORT esperam paradas. Referencia -= passo.
+    # Se preco subiu >= 1 passo desde a referencia: SHORT seguem 1 passo
+    # para cima, LONG esperam paradas. Referencia += passo.
+    # Depois desse movimento, no proximo tick volta a comparar com a nova
+    # referencia: pendentes seguem passo a passo, alinhadas a sangrar,
+    # sem pular varios passos de uma vez.
+    # Nunca a menos de 1 passo da ativa do mesmo lado, nunca no mesmo ponto
+    # da ativa, nunca no mesmo preco que qualquer ordem oposta, nunca a
+    # cruzar a linha da oposta: LONG fica sempre acima de todas as SHORT,
+    # SHORT fica sempre abaixo de todas as LONG.
+    if price is None:
         return
     settings = state["settings"]
     step = settings["step"]
-    for side in ("LONG", "SHORT"):
-        has_active = active_order(side) is not None
-        if not has_active:
-            if side == "LONG" and price > previous_price:
+    if step <= 0:
+        return
+    reference = state.get("last_reference_price")
+    if reference is None:
+        state["last_reference_price"] = round_price(price)
+        return
+    diff = price - reference
+    if abs(diff) < step:
+        return
+    if diff < 0:
+        side = "LONG"
+        delta = -step
+        state["last_reference_price"] = round_price(reference - step)
+    else:
+        side = "SHORT"
+        delta = step
+        state["last_reference_price"] = round_price(reference + step)
+    pendings = pending_orders(side)
+    if not pendings:
+        return
+    active = active_order(side)
+    opposite_prices = [o["price"] for o in state["orders"] if o["side"] != side]
+    opposite_active = active_order("SHORT" if side == "LONG" else "LONG")
+    for order in pendings:
+        new_price = round_price(order["price"] + delta)
+        # Nunca a menos de 1 passo da ativa do mesmo lado.
+        if active is not None and active["entry"] is not None:
+            if side == "LONG" and new_price < round_price(active["entry"] + step):
                 continue
-            if side == "SHORT" and price < previous_price:
+            if side == "SHORT" and new_price > round_price(active["entry"] - step):
                 continue
-        pendings = pending_orders(side)
-        active = active_order(side)
-        for index, order in enumerate(pendings):
-            desired = round_price(price + step * (index + 1)) if side == "LONG" else round_price(price - step * (index + 1))
-            diff = desired - order["price"]
-            if abs(diff) < step:
+        # Depois de uma ativar, a oposta fica sempre a 1 passo da ativa
+        # oposta: nao deixa a pendente cruzar nem igualar a ativa oposta.
+        if opposite_active is not None and opposite_active["entry"] is not None:
+            if side == "LONG" and new_price <= opposite_active["entry"]:
                 continue
-            jumps = int(abs(diff) // step)
-            if jumps < 1:
+            if side == "SHORT" and new_price >= opposite_active["entry"]:
                 continue
-            new_price = round_price(order["price"] + jumps * step if diff > 0 else order["price"] - jumps * step)
-            if active is not None and active["entry"] is not None:
-                if side == "LONG":
-                    new_price = max(new_price, round_price(active["entry"] + step))
-                else:
-                    new_price = min(new_price, round_price(active["entry"] - step))
-            order["price"] = round_price(new_price)
+        # Nunca no mesmo preco que a oposta, nunca a cruzar a oposta.
+        if new_price in opposite_prices:
+            continue
+        if side == "LONG" and opposite_prices and new_price <= max(opposite_prices):
+            continue
+        if side == "SHORT" and opposite_prices and new_price >= min(opposite_prices):
+            continue
+        order["price"] = new_price
 
 
 def farthest_pending_close_on_opposite_close(closed_side, closed_activation_price):
@@ -443,8 +491,9 @@ def trailing_prices(order, price):
         return None, None
     if order["side"] == "LONG":
         target = entry + step
-        arm = entry + step * TRAILING_ARM_FRACTION
-        if price >= arm:
+        # Trava arma quando lucro - taxas >= 0, nao a uma percentagem fixa
+        # do passo. Ordem permanece nesse preco ate armar.
+        if net_profit(entry, price, order["side"], order["qty"]) >= 0:
             order["trailing_armed"] = True
             order["best_price"] = price if order["best_price"] is None else max(order["best_price"], price)
         if order["trailing_armed"] and order["best_price"] is not None:
@@ -452,8 +501,7 @@ def trailing_prices(order, price):
             return target, trailing
     else:
         target = entry - step
-        arm = entry - step * TRAILING_ARM_FRACTION
-        if price <= arm:
+        if net_profit(entry, price, order["side"], order["qty"]) >= 0:
             order["trailing_armed"] = True
             order["best_price"] = price if order["best_price"] is None else min(order["best_price"], price)
         if order["trailing_armed"] and order["best_price"] is not None:
@@ -526,6 +574,11 @@ def try_activate(price):
     if state["closing_only"]:
         return
     settings = state["settings"]
+    # Maximo 3 ativas no total. Na pratica, nunca duas na mesma direcao,
+    # logo o teto de 3 nunca e ultrapassado por duplicado.
+    total_active = len([o for o in state["orders"] if o["status"] == "ACTIVE"])
+    if total_active >= MAX_ACTIVE_TOTAL:
+        return
     for side in ("LONG", "SHORT"):
         pendings = pending_orders(side)
         if not pendings:
@@ -550,7 +603,7 @@ def try_activate(price):
 
 
 def update_trailing_and_close(price):
-    # Trava: arma a 70% do passo. Depois de armada, guarda melhor preco,
+    # Trava: arma quando lucro - taxas >= 0. Depois de armada, guarda melhor preco,
     # recuou 1 tick do melhor, fecha a mercado no milissegundo.
     # So fecha se lucro liquido > 0 depois das taxas. Nunca fecha no negativo.
     for side in ("LONG", "SHORT"):
@@ -627,7 +680,7 @@ def engine_tick():
             refresh_live_profit(price)
             check_target(price)
             return
-        follow_pending(price, previous)
+        follow_pending(price)
         update_trailing_and_close(price)
         try_activate(price)
         refresh_live_profit(price)
@@ -658,6 +711,8 @@ def public_state():
         "closing_only": state["closing_only"],
         "price": state["price"],
         "entry_price": state["entry_price"],
+        "last_reference_price": state.get("last_reference_price"),
+        "reference_price": state.get("last_reference_price"),
         "last_price_at": state["last_price_at"],
         "message": state["message"],
         "settings": settings,
@@ -722,6 +777,7 @@ def api_start():
         state["entry_price"] = price
         state["price"] = price
         state["previous_price"] = price
+        state["last_reference_price"] = price
         state["orders"] = build_grid(price)
         state["history"] = []
         state["realized_profit"] = 0.0
@@ -769,15 +825,16 @@ PAGE = r"""
 <style>
   * { box-sizing: border-box; }
   body { margin: 0; background: #0a0a0a; color: #fff; font-family: Arial, sans-serif; }
-  header { background: #0a0a0a; border-bottom: 1px solid #262626; padding: 16px 18px 12px; display: flex; justify-content: space-between; gap: 12px; align-items: center; flex-wrap: wrap; }
+  header { background: #0a0a0a; border-bottom: 1px solid #262626; padding: 16px 18px 12px; display: flex; justify-content: space-between; gap: 12px; align-items: center; flex-wrap: wrap; position: sticky; top: 0; z-index: 10; }
   h1 { margin: 0; font-size: 26px; color: #00e676; letter-spacing: .02em; }
   .pills { display: flex; gap: 8px; flex-wrap: wrap; }
   .pill { border: 1px solid #333; border-radius: 999px; padding: 7px 12px; font-size: 13px; font-weight: 800; color: #e5e5e5; background: #141414; }
-  .status { display: flex; gap: 16px; flex-wrap: wrap; padding: 12px 18px; border-bottom: 1px solid #262626; font-size: 14px; color: #cfcfcf; }
+  .status { display: flex; gap: 18px; flex-wrap: wrap; padding: 12px 18px; border-bottom: 1px solid #262626; font-size: 14px; color: #cfcfcf; background: #0a0a0a; }
   .status b { color: #fff; }
-  main { max-width: 1180px; margin: 0 auto; padding: 16px 18px 100px; }
+  .status .live { font-weight: 800; }
+  main { max-width: 1180px; margin: 0 auto; padding: 16px 18px 110px; }
   .tabs { position: fixed; left: 0; right: 0; bottom: 0; display: flex; gap: 6px; padding: 10px 12px calc(10px + env(safe-area-inset-bottom)); background: #0a0a0a; border-top: 1px solid #262626; z-index: 20; }
-  .tab { border: 1px solid #2a2a2a; background: #141414; color: #cfcfcf; padding: 12px 10px; border-radius: 12px; cursor: pointer; font-weight: 800; flex: 1; }
+  .tab { border: 1px solid #2a2a2a; background: #141414; color: #cfcfcf; padding: 13px 10px; border-radius: 12px; cursor: pointer; font-weight: 800; flex: 1; font-size: 14px; }
   .tab.active { background: #00e676; color: #000; border-color: #00e676; }
   .panel { display: none; }
   .panel.active { display: block; }
@@ -786,32 +843,38 @@ PAGE = r"""
   .warning { background: #2a2100; border: 1px solid #f2d49b; color: #ffe08a; padding: 10px 14px; border-radius: 12px; margin-bottom: 14px; font-weight: 700; }
   .warning:empty { display: none; }
   .label { color: #a8adb4; font-size: 13px; }
-  .big { font-size: 30px; font-weight: 800; margin-top: 6px; }
+  .big { font-size: 30px; font-weight: 800; margin-top: 6px; overflow-wrap: anywhere; }
   .positive { color: #00e676; }
   .negative { color: #ff5252; }
   .actions { display: flex; gap: 10px; margin: 16px 0; }
   button { border: 0; border-radius: 12px; padding: 13px 18px; font-weight: 800; cursor: pointer; }
-  .bigbtn { width: 100%; min-height: 64px; font-size: 20px; letter-spacing: .06em; }
+  .bigbtn { width: 100%; min-height: 72px; font-size: 22px; letter-spacing: .06em; }
   .start { background: #00e676; color: #000; }
   .stop { background: #ff1744; color: #fff; }
-  .save { background: #00e676; color: #000; width: 100%; }
+  .save { background: #00e676; color: #000; width: 100%; min-height: 54px; font-size: 17px; }
   canvas { width: 100%; height: 380px; background: #0f0f0f; border: 1px solid #262626; border-radius: 16px; }
   .market { display: grid; grid-template-columns: 1fr 1fr; gap: 14px; margin-top: 14px; }
   .market h2 { margin-top: 0; }
   .short h2 { color: #ff5252; }
   .long h2 { color: #00e676; }
-  .order { display: flex; justify-content: space-between; gap: 10px; padding: 10px 0; border-bottom: 1px solid #262626; }
+  .order { display: flex; justify-content: space-between; gap: 10px; padding: 12px 0; border-bottom: 1px solid #262626; overflow-wrap: anywhere; }
   .order small { color: #a8adb4; }
-  .field { display: grid; gap: 6px; margin-bottom: 12px; }
-  input, select { padding: 12px; border: 1px solid #333; border-radius: 10px; font-size: 16px; width: 100%; background: #0a0a0a; color: #fff; }
-  .message { background: #141414; border: 1px solid #262626; padding: 12px 14px; border-radius: 12px; margin-bottom: 14px; color: #e5e5e5; }
-  .histrow { padding: 12px 0; border-bottom: 1px solid #262626; }
+  .order .profit { font-weight: 800; white-space: nowrap; }
+  .refbar { background: #ffd600; color: #000; border-radius: 10px; padding: 10px 12px; font-weight: 900; display: flex; justify-content: space-between; gap: 10px; margin: 6px 0; overflow-wrap: anywhere; }
+  .histrow { padding: 12px 0; border-bottom: 1px solid #262626; overflow-wrap: anywhere; }
   .histrow small { color: #a8adb4; }
-  @media (max-width: 700px) { .grid { grid-template-columns: 1fr; } .market { grid-template-columns: 1fr; } }
+  .field { display: grid; gap: 6px; margin-bottom: 12px; }
+  .field label { font-weight: 700; }
+  input, select { padding: 12px; border: 1px solid #333; border-radius: 10px; font-size: 16px; width: 100%; background: #0a0a0a; color: #fff; }
+  .message { background: #141414; border: 1px solid #262626; padding: 12px 14px; border-radius: 12px; margin-bottom: 14px; color: #e5e5e5; overflow-wrap: anywhere; }
+  table { width: 100%; border-collapse: collapse; }
+  th, td { text-align: left; padding: 10px 6px; border-bottom: 1px solid #262626; font-size: 14px; }
+  @media (max-width: 700px) { .grid { grid-template-columns: 1fr; } .market { grid-template-columns: 1fr; } .big { font-size: 26px; } }
 </style>
 </head>
 <body>
-<header><h1>ND-SCALPING V6</h1><div class="sub" id="statusLine">A ligar ao preco vivo...</div></header>
+<header><h1>ND-SCALPING</h1><div class="pills"><span class="pill" id="pillMode">Modo: PAPEL</span><span class="pill">Exchange: Bybit</span><span class="pill">BTC</span></div></header>
+<div class="status" id="statusLine">A ligar ao preco vivo...</div>
 <main>
   <div class="message" id="message">Pronto.</div>
   <div class="warning" id="modeWarning"></div>
@@ -823,7 +886,7 @@ PAGE = r"""
   </div>
 
   <section class="panel active" id="panel-dashboard">
-    <div class="actions"><button class="start" onclick="startBot()">INICIAR</button><button class="stop" onclick="stopBot()">PARAR</button></div>
+    <div class="actions"><button class="bigbtn start" id="mainBtn" onclick="toggleBot()">INICIAR BOT</button></div>
     <div class="grid">
       <div class="card"><div class="label">Saldo</div><div class="big" id="balance">--</div></div>
       <div class="card"><div class="label">Lucro total</div><div class="big" id="totalProfit">--</div></div>
@@ -832,6 +895,8 @@ PAGE = r"""
       <div class="card"><div class="label">Lucro vivo</div><div class="big" id="liveProfit">--</div></div>
       <div class="card"><div class="label">Modo</div><div class="big" id="modeLabel">PAPEL</div><div class="label" id="savedModeLabel"></div></div>
     </div>
+    <h2>GRID</h2>
+    <div class="card" id="gridList">Sem ordens. Carrega INICIAR BOT.</div>
     <h2>Abertas</h2>
     <div class="card" id="openList">Sem ordens ACTIVE.</div>
   </section>
@@ -839,8 +904,8 @@ PAGE = r"""
   <section class="panel" id="panel-mercado">
     <canvas id="chart" width="1100" height="380"></canvas>
     <div class="market">
-      <div class="card"><h2>LONG</h2><div id="longList"></div></div>
-      <div class="card"><h2>SHORT</h2><div id="shortList"></div></div>
+      <div class="card short"><h2>SHORT &#9660;</h2><div id="shortList"></div></div>
+      <div class="card long"><h2>LONG &#9650;</h2><div id="longList"></div></div>
     </div>
   </section>
 
@@ -849,7 +914,7 @@ PAGE = r"""
       <div class="field"><label>Filtrar por dia</label><input type="date" id="filterDay"></div>
       <div class="field"><label>Filtrar por mes</label><input type="month" id="filterMonth"></div>
       <div id="historyTotals"></div>
-      <div style="overflow:auto"><table><thead><tr><th>Lado</th><th>Entrada - Fecho</th><th>Alvo real / Trava real</th><th>Lucro</th><th>Quando</th></tr></thead><tbody id="historyRows"></tbody></table></div>
+      <div id="historyRows"></div>
     </div>
   </section>
 
@@ -860,7 +925,7 @@ PAGE = r"""
       <div class="field"><label>Qty</label><input id="setQty" type="number" step="any"></div>
       <div class="field"><label>Lucro meta (USDT)</label><input id="setTarget" type="number" step="any"></div>
       <div class="field"><label>Leverage</label><input id="setLeverage" type="number" step="1"></div>
-      <div class="field"><label>Modo</label><select id="setMode"><option value="PAPEL">PAPEL</option><option value="REAL">REAL</option></select></div>
+      <div class="field"><label>Modo</label><select id="setMode"><option value="PAPEL">PAPEL</option><option value="REAL">REAL</option><option value="TESTE">TESTE</option></select></div>
       <div class="label" id="saveResult"></div>
       <button class="save" onclick="saveSettings()">Guardar Ajustes</button>
     </div>
@@ -869,6 +934,8 @@ PAGE = r"""
 <script>
 let current = null;
 function money(v) { return Number(v || 0).toFixed(2) + " USDT"; }
+function fmt(v) { return Number(v || 0).toFixed(2); }
+function profitClass(v) { return Number(v) < 0 ? "negative" : "positive"; }
 function showTab(name) {
   document.querySelectorAll(".tab").forEach(function(b) { b.classList.toggle("active", b.dataset.tab === name); });
   document.querySelectorAll(".panel").forEach(function(p) { p.classList.toggle("active", p.id === "panel-" + name); });
@@ -885,28 +952,65 @@ async function loadState() {
 function render() {
   if (!current) return;
   document.getElementById("message").textContent = current.message || "";
-  document.getElementById("statusLine").textContent = (current.running ? "A operar" : "Parado") + (current.closing_only ? " - FECHAR SO" : "") + " - " + (current.last_price_at || "");
+  var liveCls = profitClass(current.live_profit);
+  document.getElementById("statusLine").innerHTML = "<span>Hora: <b>" + (current.last_price_at || "--") + "</b></span><span>Preco: <b>" + fmt(current.price) + "</b></span><span>Conta: <b>" + money(current.balance) + "</b></span><span>Operacao: <b>" + (current.running ? "A operar" : "Parado") + (current.closing_only ? " - FECHAR SO" : "") + "</b></span><span>P&amp;L vivo: <b class='live " + liveCls + "'>" + money(current.live_profit) + "</b></span>";
+  document.getElementById("pillMode").textContent = "Modo: " + (current.effective_mode || current.settings.mode);
+  var btn = document.getElementById("mainBtn");
+  if (btn) { btn.textContent = current.running ? "PARAR ROBO" : "INICIAR BOT"; btn.className = "bigbtn " + (current.running ? "stop" : "start"); }
   document.getElementById("balance").textContent = money(current.balance);
   document.getElementById("balance").className = "big " + (Number(current.balance) < 0 ? "negative" : "");
   document.getElementById("totalProfit").textContent = money(current.total_profit);
   document.getElementById("totalProfit").className = "big " + (Number(current.total_profit) < 0 ? "negative" : "positive");
   document.getElementById("livePrice").textContent = current.price ? Number(current.price).toFixed(2) : "--";
   document.getElementById("realized").textContent = money(current.realized_profit);
+  document.getElementById("realized").className = "big " + profitClass(current.realized_profit);
   document.getElementById("liveProfit").textContent = money(current.live_profit);
+  document.getElementById("liveProfit").className = "big " + profitClass(current.live_profit);
   document.getElementById("modeLabel").textContent = current.effective_mode || current.settings.mode;
   document.getElementById("savedModeLabel").textContent = "Guardado: " + (current.saved_mode || current.settings.mode);
   document.getElementById("modeWarning").textContent = current.mode_warning || "";
-  document.getElementById("openList").innerHTML = current.open.length ? current.open.map(function(o) { return "<div class=order><span>" + o.side + " · " + o.status + "</span><span>" + Number(o.entry).toFixed(2) + "</span></div>"; }).join("") : "Sem ordens ACTIVE.";
+  document.getElementById("openList").innerHTML = current.open.length ? current.open.map(function(o) { var t = o.side === "LONG" ? Number(o.entry) + Number(current.settings.step) : Number(o.entry) - Number(current.settings.step); return "<div class=order><span>" + o.side + " · " + o.status + "</span><span>" + fmt(o.entry) + " &#8594; " + fmt(t) + "</span><span class='profit " + profitClass(netLive(o)) + "'>" + money(netLive(o)) + "</span></div>"; }).join("") : "Sem ordens ACTIVE.";
+  renderGrid();
   document.getElementById("longList").innerHTML = listSide("LONG");
   document.getElementById("shortList").innerHTML = listSide("SHORT");
   fillSettings();
   renderHistory();
   drawChart();
 }
+function netLive(o) {
+  if (o.status !== "ACTIVE" || o.entry === null || !current) return 0;
+  var p = Number(current.price || 0);
+  var gross = o.side === "LONG" ? (p - Number(o.entry)) * Number(o.qty) : (Number(o.entry) - p) * Number(o.qty);
+  var fees = Math.abs(Number(o.entry)) * Number(o.qty) * Number(current.maker_fee || 0.0002) + Math.abs(p) * Number(o.qty) * Number(current.taker_fee || 0.00055);
+  return gross - fees;
+}
+function orderRow(o) {
+  var base = o.status === "ACTIVE" ? Number(o.entry) : Number(o.price);
+  var target = o.side === "LONG" ? base + Number(current.settings.step) : base - Number(current.settings.step);
+  var profit = o.status === "ACTIVE" ? netLive(o) : 0;
+  var arrow = o.side === "LONG" ? "&#9650;" : "&#9660;";
+  return "<div class=order><span>" + arrow + " " + o.side + " · " + o.status + "</span><span>" + fmt(base) + " &#8594; " + fmt(target) + "</span><span class='profit " + profitClass(profit) + "'>" + money(profit) + "</span></div>";
+}
+function renderGrid() {
+  var el = document.getElementById("gridList");
+  if (!el) return;
+  if (!current.orders.length) { el.textContent = "Sem ordens. Carrega INICIAR BOT."; return; }
+  var rows = current.orders.slice().sort(function(a, b) { return Number(b.price) - Number(a.price); });
+  var html = "";
+  var refInserted = false;
+  var price = Number(current.price || 0);
+  rows.forEach(function(o) {
+    if (!refInserted && price >= Number(o.price)) { html += "<div class=refbar><span>Ref: preco atual</span><span>" + fmt(price) + "</span></div>"; refInserted = true; }
+    html += orderRow(o);
+  });
+  if (!refInserted) html += "<div class=refbar><span>Ref: preco atual</span><span>" + fmt(price) + "</span></div>";
+  el.innerHTML = html;
+}
 function listSide(side) {
   const rows = current.orders.filter(function(o) { return o.side === side; });
   if (!rows.length) return "Sem ordens.";
-  return rows.map(function(o) { return "<div class=order><span>" + o.side + " · " + o.status + "</span><span>" + Number(o.price).toFixed(2) + "</span></div>"; }).join("");
+  rows.sort(function(a, b) { return side === "LONG" ? Number(a.price) - Number(b.price) : Number(b.price) - Number(a.price); });
+  return rows.map(function(o) { return orderRow(o); }).join("");
 }
 function fillSettings() {
   const s = current.settings;
@@ -929,6 +1033,7 @@ async function saveSettings() {
 }
 async function startBot() { await fetch("/api/start", { method: "POST" }); await loadState(); }
 async function stopBot() { await fetch("/api/stop", { method: "POST" }); await loadState(); }
+async function toggleBot() { if (current && current.running) { await stopBot(); } else { await startBot(); } }
 function renderHistory() {
   const day = document.getElementById("filterDay").value;
   const month = document.getElementById("filterMonth").value;
@@ -942,7 +1047,7 @@ function renderHistory() {
   const total = longTotal + shortTotal;
   const base = Number(current.settings.initial_paper_balance) || 1;
   document.getElementById("historyTotals").innerHTML = "<p>LONG: " + money(longTotal) + " | SHORT: " + money(shortTotal) + " | Total: " + money(total) + " (" + (total / base * 100).toFixed(2) + "% sobre saldo da operacao)</p>";
-  document.getElementById("historyRows").innerHTML = rows.map(function(h) { return "<tr><td>" + h.side + "</td><td>" + Number(h.entry).toFixed(2) + " - " + Number(h.exit).toFixed(2) + "</td><td>" + (h.target === null ? "--" : Number(h.target).toFixed(2)) + " / " + (h.trailing === null ? "--" : Number(h.trailing).toFixed(2)) + "</td><td>" + money(h.profit) + "</td><td>" + h.closed_at + "</td></tr>"; }).join("");
+  document.getElementById("historyRows").innerHTML = rows.length ? rows.map(function(h) { var hora = String(h.closed_at || "").slice(11) || String(h.closed_at || ""); return "<div class=histrow><div><b>" + h.side + "</b> · " + hora + " · <span class='" + profitClass(h.profit) + "'>" + money(h.profit) + "</span></div><div><small>" + fmt(h.entry) + " &#8594; " + fmt(h.exit) + " · Alvo real / Trava real: " + (h.target === null ? "--" : fmt(h.target)) + " / " + (h.trailing === null ? "--" : fmt(h.trailing)) + "</small></div></div>"; }).join("") : "Sem historico.";
 }
 document.getElementById("filterDay").addEventListener("change", renderHistory);
 document.getElementById("filterMonth").addEventListener("change", renderHistory);
@@ -952,6 +1057,7 @@ function drawChart() {
   const ctx = canvas.getContext("2d");
   ctx.clearRect(0, 0, canvas.width, canvas.height);
   const points = current.price_history.map(function(p) { return p.price; });
+  ctx.fillStyle = "#fff";
   if (points.length < 2) { ctx.fillText("A aguardar preco vivo...", 20, 40); return; }
   let min = Math.min.apply(null, points);
   let max = Math.max.apply(null, points);
@@ -961,14 +1067,14 @@ function drawChart() {
   current.orders.forEach(function(o) { labels.push({ price: o.price, text: o.side + " " + Number(o.price).toFixed(0) }); });
   labels.sort(function(a, b) { return b.price - a.price; });
   const y = function(p) { return 20 + (max - p) / (max - min) * 330; };
-  ctx.strokeStyle = "#d8dce2";
+  ctx.strokeStyle = "#333";
   let lastLabelY = -999;
   labels.forEach(function(item) {
     const yy = y(item.price);
     ctx.beginPath(); ctx.moveTo(0, yy); ctx.lineTo(canvas.width, yy); ctx.stroke();
-    if (Math.abs(yy - lastLabelY) >= 18) { ctx.fillStyle = "#17191d"; ctx.fillText(item.text, 10, yy - 5); lastLabelY = yy; }
+    if (Math.abs(yy - lastLabelY) >= 18) { ctx.fillStyle = "#fff"; ctx.fillText(item.text, 10, yy - 5); lastLabelY = yy; }
   });
-  ctx.strokeStyle = "#17191d"; ctx.lineWidth = 2; ctx.beginPath();
+  ctx.strokeStyle = "#00e676"; ctx.lineWidth = 2; ctx.beginPath();
   points.forEach(function(p, i) { const x = i / Math.max(points.length - 1, 1) * canvas.width; if (i === 0) ctx.moveTo(x, y(p)); else ctx.lineTo(x, y(p)); });
   ctx.stroke();
 }
