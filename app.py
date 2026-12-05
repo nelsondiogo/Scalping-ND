@@ -409,6 +409,34 @@ def nova_pendente(lado, preco):
     state["orders"].append({"id": state["next_id"], "side": lado, "price": round_price(preco), "qty": state["settings"]["qty"], "status": "PENDING", "entry": None, "trailing_armed": False, "best_price": None, "target_price": None, "trailing_price": None, "taxa_abertura": 0.0, "taxa_abertura_paga": False})
 
 
+def verifica_passo(lado, candidato, ignorar_id=None):
+    # CORRECAO UNICA - SO O PASSO. Passo = distancia entre ordens, sempre exato, definido nos Ajustes.
+    # Nova PENDING nunca nasce de preco_atual. Formula unica:
+    # LONG: nova_entrada = ultima_entrada_lado + passo
+    # SHORT: nova_entrada = ultima_entrada_lado - passo
+    # Nunca nova_entrada = preco_atual +/- passo.
+    # Ex: ultima 44701.40, passo 50, nova = 44751.40. Nunca 44702.70.
+    # Distancia entre LONG e SHORT sempre 1 passo. Nunca 1.30, nunca 49.20.
+    # Distancia entre PENDING e ACTIVE a sangrar sempre 1 passo. Nunca a frente, nunca a 1.30.
+    # Se distancia < passo, desloca para passo exato.
+    passo = state["settings"]["step"]
+    novo = round_price(candidato)
+    for _ in range(30):
+        conflito = None
+        for o in state["orders"]:
+            if ignorar_id is not None and o["id"] == ignorar_id:
+                continue
+            if o["side"] == lado and o["status"] == "PENDING":
+                continue
+            if abs(round_price(preco_da(o)) - novo) < passo - 0.000001:
+                conflito = round_price(preco_da(o))
+                break
+        if conflito is None:
+            return novo
+        novo = round_price(novo + passo) if novo >= conflito else round_price(novo - passo)
+    return novo
+
+
 def verifica_distancia(lado, candidato, ignorar_id=None):
     # Antes de nascer e antes de mover: >= 1 passo de TODAS as opostas e da
     # ativa a sangrar (e das pendentes do proprio lado, para manter a grelha
@@ -473,14 +501,17 @@ def nascer_atras(lado):
         if base is None:
             return
         # Sem fila: unica excecao, base e a entrada inicial (nunca preco_atual).
-        nova_pendente(lado, verifica_distancia(lado, base + s["step"] if lado == "LONG" else base - s["step"]))
+        nova_pendente(lado, verifica_passo(lado, base + s["step"] if lado == "LONG" else base - s["step"]))
         return
     # Ultima da fila: LONG = maior preco, SHORT = menor preco. A nova nasce
     # a 1 passo PARA TRAS dessa ultima, herdando o seu decimal exato.
     ultimo = max(preco_da(o) for o in rows) if lado == "LONG" else min(preco_da(o) for o in rows)
     candidato = round_price(ultimo + s["step"]) if lado == "LONG" else round_price(ultimo - s["step"])
+    # Formula unica: LONG nova_entrada = ultima_entrada_lado + passo;
+    # SHORT nova_entrada = ultima_entrada_lado - passo. Nunca preco_atual +/- passo.
+    # Ex: ultima 44701.40, passo 50, nova = 44751.40. Nunca 44702.70.
     # Verificacao antes de nascer: >= passo de todas as opostas e da ativa.
-    candidato = verifica_distancia(lado, candidato)
+    candidato = verifica_passo(lado, candidato)
     if existe(lado, candidato) or existe_oposto(lado, candidato):
         return
     nova_pendente(lado, candidato)
@@ -524,9 +555,10 @@ def mover_pendentes(preco):
     for o in pend:
         # 1 passo a partir da propria posicao: herda o decimal da ordem, nao do preco.
         novo = round_price(o["price"] + delta)
-        # Antes de mover: verifica_distancia() contra opostas e ativa a sangrar.
+        # Mover PENDING: move a partir do proprio preco dela, 1 passo de cada vez, nunca a partir do preco atual.
+        # Antes de mover: verifica_passo() contra opostas e ativa a sangrar.
         # Se ficaria a < passo, corrige para passo exato, nunca a 1.30 nem a 49.20.
-        o["price"] = verifica_distancia(lado, novo, ignorar_id=o["id"])
+        o["price"] = verifica_passo(lado, novo, ignorar_id=o["id"])
     limpa_duplicados()
     limpa_excesso()
 
