@@ -11,6 +11,29 @@
 # Fecha a mercado reduceOnly, para nunca abrir posicao contraria por engano.
 # No INICIAR, em REAL, aplica modo hedge e leverage.
 # Taxas por defeito: maker 0,02% e taker 0,055%. Em REAL le as taxas reais da conta.
+# CORRECAO DAS TAXAS - PONTO, SEM DUPLA CONTAGEM:
+# Ao ativar, paga taxa. Ja foi paga. Nao desconta outra vez.
+# Ao fechar, paga taxa. Fecha com lucro. Nao faz calculo de nada,
+# apenas paga taxa e fecha com lucro. Ponto.
+# Se passou o alvo, fecha. Nao calcula abertura + fechamento.
+# Apenas paga taxa de fechamento e fecha com lucro.
+# Trava arma quando lucro >= 0. Ela calcula: passos a favor
+# MENOS taxas de fechamento a mercado. Porque so fechamento?
+# Porque taxa de abertura ja foi paga ao ativar a ordem.
+# Implementacao: ao ativar, deduct taxa_abertura =
+# preco_entrada * qty * taxa_maker (0,02%) do saldo, marca
+# taxa_abertura_paga = True. No calculo da trava e do lucro vivo,
+# usa lucro_passos - taxa_fechamento_estimada, onde
+# taxa_fechamento_estimada = preco_atual * qty * taxa_taker (0,055%).
+# Nunca lucro_passos - (taxa_abertura + taxa_fechamento).
+# Ao fechar, deduct taxa_fechamento_real =
+# preco_fecho * qty * taxa_taker do saldo (via lucro liquido).
+# Exemplo: LONG 48365.40 -> 48415.40, preco 48401.20,
+# passos a favor 35.80, lucro passos 0.0358,
+# taxa fechamento 0.0266, trava = 0.0358 - 0.0266 = +0.0092 >= 0, arma.
+# Nunca 0.0358 - 0.036.
+# Em REAL le taxas reais da conta, mas mantem a logica:
+# abertura ja paga, trava so desconta fechamento.
 # CORRECAO PRINCIPAL - A SOLUCAO PARA OS 4 ERROS:
 # 1. UM SO PRECO: uma so variavel preco_atual. get_preco() e chamada
 #    UMA VEZ por volta do loop, o resultado e guardado em
@@ -49,10 +72,10 @@
 # desse movimento, as pendentes seguem passo a passo, alinhadas a sangrar,
 # sem pular. Depois de uma ordem ativar, a oposta fica sempre a 1 passo
 # da ativa oposta.
-# Trava: bot calcula lucro - taxas. Se >= 0, trava arma. Ordem permanece
+# Trava: bot calcula lucro_passos - taxa_fechamento. Se >= 0, trava arma. Ordem permanece
 # nesse preco. Depois guarda melhor preco, reverteu 1 tick (0,1) do melhor,
 # fecha a mercado. So fica a sangrar a ordem que nunca chegou a
-# lucro - taxas >= 0 antes de reverter.
+# lucro_passos - taxa_fechamento >= 0 antes de reverter.
 # ATIVAR E FECHAR POR ATRAVESSAMENTO, NAO POR IGUALDADE EXATA:
 # LONG ativa se preco >= preco da ordem; fecha se preco >= alvo.
 # SHORT ativa se preco <= preco da ordem; fecha se preco <= alvo.
@@ -60,7 +83,7 @@
 # que sobrou. Nunca move antes de verificar. Nunca duplica: quando ativa,
 # a pendente passa a ativa, nao nasce outra igual. Antes de nascer,
 # verifica se ja existe ordem naquele preco.
-# TRAVA RIGIDA: assim que lucro - taxas >= 0, arma na hora. Depois de
+# TRAVA RIGIDA: assim que lucro_passos - taxa_fechamento >= 0, arma na hora. Depois de
 # armada, segue o preco: atualiza melhor_preco a cada tick em lucro
 # liquido e fecha a mercado quando preco <= melhor - tick (LONG) ou
 # preco >= melhor + tick (SHORT). So sangra quem nunca chegou a >= 0.
@@ -262,6 +285,7 @@ state = {
     "paper_balance": DEFAULT_SETTINGS["initial_paper_balance"],
     "realized_profit": 0.0,
     "live_profit": 0.0,
+    "taxas_abertura_pagas": 0.0,
     "history": [],
     "orders": [],
     "price_history": [],
@@ -332,21 +356,41 @@ def round_price(price):
     return round(round(float(price) / TICK) * TICK, 1)
 
 
+def lucro_passos(entry, exit_price, side, qty):
+    # Lucro bruto dos passos a favor, sem taxa nenhuma.
+    return (exit_price - entry) * qty if side == "LONG" else (entry - exit_price) * qty
+
+
+def taxa_fechamento_estimada(exit_price, qty):
+    # Taxa de fechamento a mercado, estimada ao preco atual.
+    _maker_fee, taker_fee = current_fees()
+    return abs(exit_price) * qty * taker_fee
+
+
+def taxa_abertura_para(entry, qty):
+    maker_fee, _taker_fee = current_fees()
+    return abs(entry) * qty * maker_fee
+
+
 def net_profit(entry, exit_price, side, qty):
-    maker_fee, taker_fee = current_fees()
-    gross = (exit_price - entry) * qty if side == "LONG" else (entry - exit_price) * qty
-    entry_fee = abs(entry) * qty * maker_fee
-    exit_fee = abs(exit_price) * qty * taker_fee
-    return gross - entry_fee - exit_fee
+    # CORRECAO DAS TAXAS: lucro liquido = lucro_passos - taxa_fechamento.
+    # NUNCA lucro_passos - (taxa_abertura + taxa_fechamento).
+    # A taxa de abertura ja foi paga ao ativar e ja saiu do saldo em
+    # try_activate(); desconta-la aqui seria pagar duas vezes.
+    # Exemplo: LONG 48365.40 -> 48415.40, preco 48401.20,
+    # passos a favor 35.80, lucro passos 0.0358, taxa fechamento 0.0266,
+    # trava = 0.0358 - 0.0266 = +0.0092 >= 0, arma. Nunca 0.0358 - 0.036.
+    return lucro_passos(entry, exit_price, side, qty) - taxa_fechamento_estimada(exit_price, qty)
 
 
 def breakeven_move(entry, qty):
-    # Ponto de equilibrio: cerca de preco x 0,075% (taxas maker + taker).
+    # Ponto de equilibrio: so falta pagar a taxa de fechamento.
+    # A taxa de abertura ja foi paga ao ativar, nao entra aqui.
     # Serve so para explicar porque e que a trava espera: nunca fecha no negativo.
-    maker_fee, taker_fee = current_fees()
+    _maker_fee, taker_fee = current_fees()
     if qty <= 0:
         return 0.0
-    return abs(entry) * (maker_fee + taker_fee)
+    return abs(entry) * taker_fee
 
 
 def active_order(side):
@@ -498,6 +542,8 @@ def new_pending(side, price):
         "best_price": None,
         "target_price": None,
         "trailing_price": None,
+        "taxa_abertura": 0.0,
+        "taxa_abertura_paga": False,
     }
     return order
 
@@ -652,8 +698,9 @@ def trailing_prices(order, price):
         return None, None
     if order["side"] == "LONG":
         target = entry + step
-        # Trava arma quando lucro - taxas >= 0, nao a uma percentagem fixa
+        # Trava arma quando lucro_passos - taxa_fechamento >= 0, nao a uma percentagem fixa
         # do passo. Ordem permanece nesse preco ate armar.
+        # A taxa de abertura ja foi paga ao ativar: nao entra aqui.
         if net_profit(entry, price, order["side"], order["qty"]) >= 0:
             order["trailing_armed"] = True
             order["best_price"] = price if order["best_price"] is None else max(order["best_price"], price)
@@ -674,12 +721,20 @@ def trailing_prices(order, price):
 def close_active(order, price, reason):
     settings = state["settings"]
     qty = order["qty"]
+    # Ao fechar, paga taxa. Fecha com lucro. Nao faz calculo de nada,
+    # apenas paga taxa e fecha com lucro. Ponto.
+    # taxa_fechamento_real = preco_fecho * qty * taxa_taker.
+    # Ja esta descontada dentro de net_profit() (lucro_passos - taxa_fechamento).
+    # Nao descontar a taxa de abertura outra vez: ela ja saiu do saldo ao ativar.
     profit = net_profit(order["entry"], price, order["side"], qty)
+    taxa_fechamento_real = taxa_fechamento_estimada(price, qty)
     target, trailing = trailing_prices(order, price)
     state["orders"] = [o for o in state["orders"] if o["id"] != order["id"]]
     state["realized_profit"] = round(state["realized_profit"] + profit, 6)
     if effective_mode() in ("PAPEL", "TESTE"):
-        state["paper_balance"] = round(settings["initial_paper_balance"] + state["realized_profit"], 6)
+        # Saldo PAPEL = inicial + lucro liquido (ja com taxa de fecho)
+        # - taxas de abertura ja pagas ao ativar. Nunca reseta a 0.
+        state["paper_balance"] = round(settings["initial_paper_balance"] + state["realized_profit"] - state["taxas_abertura_pagas"], 6)
     state["history"].insert(0, {
         "id": order["id"],
         "side": order["side"],
@@ -687,6 +742,8 @@ def close_active(order, price, reason):
         "exit": round_price(price),
         "qty": qty,
         "profit": round(profit, 6),
+        "taxa_abertura": round(order.get("taxa_abertura", 0.0), 6),
+        "taxa_fechamento": round(taxa_fechamento_real, 6),
         "target": None if target is None else round_price(target),
         "trailing": None if trailing is None else round_price(trailing),
         "reason": reason,
@@ -761,6 +818,16 @@ def try_activate(price):
         nearest["status"] = "ACTIVE"
         nearest["entry"] = nearest["price"]
         nearest["best_price"] = nearest["price"]
+        # CORRECAO DAS TAXAS - AO ATIVAR, PAGA TAXA. JA FOI PAGA.
+        # taxa_abertura = preco_entrada * qty * taxa_maker (0,02%).
+        # Deduct do saldo agora, marca taxa_abertura_paga = True.
+        # Em REAL a Bybit cobra; em PAPEL / TESTE abate-se do saldo PAPEL.
+        # Nunca descontar outra vez na trava, no lucro vivo ou ao fechar.
+        nearest["taxa_abertura"] = taxa_abertura_para(nearest["entry"], nearest["qty"])
+        nearest["taxa_abertura_paga"] = True
+        if effective_mode() in ("PAPEL", "TESTE"):
+            state["taxas_abertura_pagas"] = round(state["taxas_abertura_pagas"] + nearest["taxa_abertura"], 6)
+            state["paper_balance"] = round(state["settings"]["initial_paper_balance"] + state["realized_profit"] - state["taxas_abertura_pagas"], 6)
         activated_any = True
         # Quando uma ativa, nao nasce nada. Fica 1 ACTIVE + (QTD-1) PENDING.
         # So nasce 1 quando a ACTIVE fechar (em close_active).
@@ -769,11 +836,11 @@ def try_activate(price):
 
 def update_trailing_and_close(price):
     # PRIMEIRO: verificar fechar por atravessamento / trava, antes de mover.
-    # Trava: arma quando lucro - taxas >= 0. Depois de armada, guarda melhor preco,
+    # Trava: arma quando lucro_passos - taxa_fechamento >= 0. Depois de armada, guarda melhor preco,
     # segue o preco a cada tick em lucro liquido, e se recuou 1 tick do melhor,
     # fecha a mercado no milissegundo. Se atravessou o alvo, a trava ja esta
     # armada e segue o preco; o fecho acontece na reversao de 1 tick, com lucro.
-    # So fecha se lucro liquido > 0 depois das taxas. Nunca fecha no negativo.
+    # So fecha se lucro liquido > 0 depois da taxa de fechamento. Nunca fecha no negativo.
     changed = False
     for side in ("LONG", "SHORT"):
         order = active_order(side)
@@ -815,13 +882,16 @@ def refresh_live_profit(price):
     live = 0.0
     for order in state["orders"]:
         if order["status"] == "ACTIVE" and order["entry"] is not None:
+            # Lucro vivo = lucro_passos - taxa_fechamento_estimada.
+            # A taxa de abertura ja foi paga ao ativar, nao desconta outra vez.
             live += net_profit(order["entry"], price, order["side"], order["qty"])
     state["live_profit"] = round(live, 6)
 
 
 def check_target(price):
     settings = state["settings"]
-    total = state["realized_profit"] + state["live_profit"]
+    # Total liquido = realizado + vivo - taxas de abertura ja pagas.
+    total = state["realized_profit"] + state["live_profit"] - state["taxas_abertura_pagas"]
     if total >= settings["target_profit"] and settings["target_profit"] > 0:
         if not state["closing_only"]:
             state["closing_only"] = True
@@ -901,7 +971,11 @@ def public_state():
         real = real_available_balance(settings["symbol"])
         if real is not None:
             balance = real
-    total = round(state["realized_profit"] + state["live_profit"], 6)
+    if effective_mode() in ("PAPEL", "TESTE"):
+        # Saldo PAPEL = inicial + realizado (ja com taxa de fecho) - aberturas ja pagas.
+        balance = round(settings["initial_paper_balance"] + state["realized_profit"] - state["taxas_abertura_pagas"], 6)
+    # Total liquido = realizado + vivo - taxas de abertura ja pagas.
+    total = round(state["realized_profit"] + state["live_profit"] - state["taxas_abertura_pagas"], 6)
     maker_fee, taker_fee = current_fees()
     return {
         "running": state["running"],
@@ -923,6 +997,7 @@ def public_state():
         "balance": balance,
         "realized_profit": state["realized_profit"],
         "live_profit": state["live_profit"],
+        "taxas_abertura_pagas": state["taxas_abertura_pagas"],
         "total_profit": total,
         "orders": state["orders"],
         "open": [o for o in state["orders"] if o["status"] == "ACTIVE"],
@@ -981,6 +1056,7 @@ def api_start():
         state["history"] = []
         state["realized_profit"] = 0.0
         state["live_profit"] = 0.0
+        state["taxas_abertura_pagas"] = 0.0
         state["paper_balance"] = state["settings"]["initial_paper_balance"]
         state["running"] = True
         state["closing_only"] = False
@@ -1183,8 +1259,10 @@ function netLive(o) {
   if (o.status !== "ACTIVE" || o.entry === null || !current) return 0;
   var p = Number(current.price || 0);
   var gross = o.side === "LONG" ? (p - Number(o.entry)) * Number(o.qty) : (Number(o.entry) - p) * Number(o.qty);
-  var fees = Math.abs(Number(o.entry)) * Number(o.qty) * Number(current.maker_fee || 0.0002) + Math.abs(p) * Number(o.qty) * Number(current.taker_fee || 0.00055);
-  return gross - fees;
+  // CORRECAO DAS TAXAS: lucro vivo = lucro_passos - taxa_fechamento.
+  // A taxa de abertura ja foi paga ao ativar, nao desconta outra vez.
+  var taxaFechamento = Math.abs(p) * Number(o.qty) * Number(current.taker_fee || 0.00055);
+  return gross - taxaFechamento;
 }
 function orderRow(o) {
   var base = o.status === "ACTIVE" ? Number(o.entry) : Number(o.price);
