@@ -1,6 +1,31 @@
 # ND-SCALPING V6 - app.py - um unico ficheiro
 # Flask + ccxt + frontend no mesmo ficheiro. Pronto para o Render.
 # Start command no Render: python app.py
+# CORRECAO 1 - CALCULO DO LUCRO E PERDA (EXEMPLO DO PRINT):
+# Saldo 1000.18, Lucro total 0.16, Lucro obtido 0.29, Lucro vivo -0.02 estava errado.
+# Conta certa: Lucro total = 0.29 + (-0.02) = 0.27, Saldo = 1000 + 0.27 = 1000.27.
+# Erro: a taxa de abertura era descontada 2 vezes, em lugares diferentes.
+# Solucao, UMA SO FORMULA, em calcula_saldo(), usada pelo loop, Dashboard e /api/state:
+# - Ao ativar, taxa_abertura = preco_entrada * qty * taxa_maker e registada UMA VEZ
+#   em taxas_abertura_pagas, com taxa_abertura_paga = True. Nunca descontada outra vez.
+# - Lucro vivo = soma das ACTIVE de (passos_a_favor - taxa_fechamento_estimada),
+#   taxa_fechamento_estimada = preco_atual * qty * taxa_taker. So fechamento, nunca abertura.
+# - Lucro obtido = soma das fechadas de (passos_fechados - taxa_fechamento_real).
+#   So fechamento, porque a abertura ja foi registada ao ativar.
+# - Lucro total = Lucro obtido + Lucro vivo. Sem descontar mais nada.
+# - Saldo PAPEL = 1000 + Lucro total. Sem descontar mais nada.
+#   Saldo REAL = saldo real lido da Bybit. Sem duas formulas diferentes.
+# - /api/state devolve saldo, lucro_total, lucro_obtido, lucro_vivo da mesma
+#   calcula_saldo(), para baterem sempre: saldo - 1000 = lucro_total = obtido + vivo (PAPEL).
+# CORRECAO 2 - BOT NAO CONECTAVA A BYBIT:
+# - 1o REST publica: GET https://api.bybit.com/v5/market/tickers?category=linear&symbol=BTCUSDT
+#   -> result.list[0].lastPrice. 2o fallback ccxt fetch_ticker(BTC/USDT:USDT).
+#   3o mantem ultimo preco valido e mostra erro, nunca 0 em silencio.
+# - Saldo REAL: 1o ccxt fetch_balance, 2o REST privada
+#   GET /v5/account/wallet-balance?accountType=UNIFIED com HMAC SHA256,
+#   com BYBIT_API_KEY / BYBIT_API_SECRET do Render Environment, nunca no codigo.
+#   Se falhar, mostra bybit_error exato em /api/state e no topo, fica em PAPEL
+#   por seguranca, sem apagar a escolha guardada.
 # CORRECAO BYBIT - PORQUE NAO LIA O PRECO:
 # 1. Antes so tentava ccxt. Se o ccxt falhasse a carregar mercados, ou se
 #    faltasse a biblioteca no Render, o preco ficava a None para sempre.
@@ -11,6 +36,30 @@
 # 4. Se as duas falharem, mantem o ultimo preco valido e mostra o erro em
 #    /api/state (bybit_error) e no ecra. Nunca fica a 0 em silencio.
 # 5. So 3 funcoes mexem nas ordens: nascer_atras, mover_pendentes, ativar_fechar.
+# CORRECAO PRINCIPAL - DISTANCIA DAS PENDENTES QUE NASCEM A FRENTE DA ATIVA A SANGRAR:
+# Exemplo do print corrigido: SHORT ACTIVE 44701.40, alvo 44651.40. Nao pode haver
+# SHORT PENDING 44702.70 (1.30 do alvo) nem LONG PENDING a 49.20 da SHORT ACTIVE,
+# nem 4 LONG e 4 SHORT quando Qtd por lado = 3.
+# Causa: PENDING nasceu do preco_atual, com decimal .70, enquanto a ACTIVE nasceu
+# do preco antigo, com decimal .40. Misturou duas bases, deu 1.30.
+# Solucao, aplicada em nascer_atras(), verifica_distancia() e mover_pendentes():
+# - PENDING nova NUNCA nasce do preco_atual. Nasce da ACTIVE ou da ultima da fila.
+# - nova_entrada = ultima_entrada_lado +/- passo, usando exatamente o decimal da
+#   ultima_entrada, nunca do preco_atual. Ex: SHORT ACTIVE 44701.40, PENDING atras
+#   = 44751.40, exatamente 50. Nunca 44702.70.
+# - PENDING nunca nasce a frente da ativa a sangrar. A frente = na direcao do alvo.
+#   Para SHORT, a frente e abaixo. Para LONG, a frente e acima. A nova nasce atras,
+#   no sentido oposto ao alvo, a 1 passo da ultima.
+# - Antes de nascer: se nova_entrada - entrada_oposta < passo, ou se
+#   abs(nova_entrada - entrada_ativa) < passo, nao nasce nessa posicao, desloca
+#   1 passo para longe, ate ficar a >= passo de todas as opostas e da ativa.
+# - verifica_distancia() corre antes de nascer e antes de mover, verifica todas
+#   as ordens do lado oposto e a ativa a sangrar. Se distancia < passo, corrige.
+# - Contagem: total por lado = PENDING + ACTIVE = Qtd por lado, exatamente.
+#   Se houver 4, apaga a mais distante. limpa_duplicados() e limpa_excesso() a cada volta.
+# - Nunca duas ativas em simultaneo: se houver LONG ACTIVE e SHORT ACTIVE ao mesmo
+#   tempo, fechar primeiro a que esta em lucro, depois mover. Preco tem de ficar
+#   entre LONG e SHORT a 1 passo.
 # REGRAS:
 # 1. Um so preco, lido 1 vez por volta, usado para tudo. Preco vivo mesmo parado, nunca 0.
 #    Saldo real da Bybit. Em PAPEL, 1000 + P&L.
@@ -44,7 +93,10 @@ import os
 import threading
 import time
 import urllib.error
+import urllib.parse
 import urllib.request
+import hashlib
+import hmac
 from flask import Flask, jsonify, render_template_string, request
 
 try:
@@ -196,6 +248,96 @@ def get_price():
     return state["price"]
 
 
+def fetch_real_balance_ccxt():
+    # Saldo REAL, tentativa 1: ccxt fetch_balance. Nunca chaves no codigo.
+    ex = get_exchange()
+    if ex is None:
+        raise RuntimeError("ccxt indisponivel")
+    b = ex.fetch_balance()
+    usdt = b.get("USDT", {}) or {}
+    v = clean_float(usdt.get("free"), 0.0)
+    # Em contas UNIFIED o free pode vir a 0 e o total estar em total.
+    if v <= 0:
+        v = clean_float(usdt.get("total"), v)
+    return v
+
+
+def fetch_real_balance_rest():
+    # Saldo REAL, tentativa 2: REST privada Bybit, HMAC SHA256.
+    # Chaves so do Render Environment (BYBIT_API_KEY / BYBIT_API_SECRET), nunca no codigo.
+    api_key = os.environ.get("BYBIT_API_KEY", "")
+    secret = os.environ.get("BYBIT_API_SECRET", "")
+    if not api_key or not secret:
+        raise RuntimeError("Sem BYBIT_API_KEY / BYBIT_API_SECRET no Render")
+    timestamp = str(int(time.time() * 1000))
+    recv_window = "5000"
+    params = {"accountType": "UNIFIED", "coin": "USDT"}
+    query = urllib.parse.urlencode(params)
+    to_sign = timestamp + api_key + recv_window + query
+    sign = hmac.new(secret.encode("utf-8"), to_sign.encode("utf-8"), hashlib.sha256).hexdigest()
+    url = "https://api.bybit.com/v5/account/wallet-balance?" + query
+    req = urllib.request.Request(url, headers={"X-BAPI-API-KEY": api_key, "X-BAPI-TIMESTAMP": timestamp, "X-BAPI-RECV-WINDOW": recv_window, "X-BAPI-SIGN": sign, "User-Agent": "ND-SCALPING-V6"})
+    with urllib.request.urlopen(req, timeout=5) as r:
+        data = json.loads(r.read().decode("utf-8"))
+    if str(data.get("retCode")) != "0":
+        raise RuntimeError("Bybit wallet-balance: " + str(data.get("retMsg") or data.get("retCode")))
+    rows = (data.get("result") or {}).get("list") or []
+    if not rows:
+        raise RuntimeError("Bybit wallet-balance sem lista")
+    coins = rows[0].get("coin") or []
+    for c in coins:
+        if str(c.get("coin")) == "USDT":
+            return clean_float(c.get("walletBalance"), 0.0)
+    return clean_float(rows[0].get("totalWalletBalance"), 0.0)
+
+
+def get_real_balance():
+    # Saldo REAL com cache 5s: 1o ccxt, 2o REST privada. Se falhar, guarda o erro
+    # exato em bybit_error, devolve o ultimo valor valido e NAO apaga a escolha guardada.
+    if time.time() - _BALANCE["at"] < 5.0 and _BALANCE["value"] is not None:
+        return _BALANCE["value"]
+    erro = ""
+    for fn in (fetch_real_balance_ccxt, fetch_real_balance_rest):
+        try:
+            v = fn()
+            _BALANCE["value"] = v
+            _BALANCE["at"] = time.time()
+            return v
+        except Exception as e:
+            erro = str(e)[:200]
+    state["bybit_error"] = "Saldo Bybit: " + erro
+    return _BALANCE["value"]
+
+
+def calcula_saldo():
+    # UNICA FUNCAO DE SALDO / LUCRO. Usada pelo loop, Dashboard e /api/state.
+    # Nunca outra formula em nenhum outro sitio. Nunca descontar taxa_abertura aqui:
+    # ela foi registada UMA VEZ ao ativar, em taxas_abertura_pagas. Desconta-la aqui
+    # seria a segunda vez e era isso que fazia 0.29 + (-0.02) dar 0.16 em vez de 0.27.
+    # Lucro obtido = soma das fechadas (passos_fechados - taxa_fechamento_real).
+    # Lucro vivo = soma das ACTIVE de (passos_a_favor - taxa_fechamento_estimada).
+    # Lucro total = Lucro obtido + Lucro vivo. Sem descontar mais nada.
+    # Saldo PAPEL = inicial + Lucro total. Saldo REAL = saldo real lido da Bybit.
+    preco = state["price"]
+    obtido = round(state["realized_profit"], 6)
+    vivo = 0.0
+    if preco is not None:
+        for o in state["orders"]:
+            if o["status"] == "ACTIVE" and o.get("entry") is not None:
+                vivo += net_profit(o["entry"], preco, o["side"], o["qty"])
+    vivo = round(vivo, 6)
+    total = round(obtido + vivo, 6)
+    inicial = state["settings"]["initial_paper_balance"]
+    if effective_mode() == "REAL":
+        real = get_real_balance()
+        saldo = round(real, 6) if real is not None else round(inicial + total, 6)
+    else:
+        saldo = round(inicial + total, 6)
+    state["live_profit"] = vivo
+    state["paper_balance"] = saldo
+    return {"saldo": saldo, "lucro_total": total, "lucro_obtido": obtido, "lucro_vivo": vivo, "balance": saldo, "total_profit": total, "realized_profit": obtido, "live_profit": vivo}
+
+
 def current_fees():
     if effective_mode() != "REAL":
         return 0.0002, 0.00055
@@ -267,8 +409,61 @@ def nova_pendente(lado, preco):
     state["orders"].append({"id": state["next_id"], "side": lado, "price": round_price(preco), "qty": state["settings"]["qty"], "status": "PENDING", "entry": None, "trailing_armed": False, "best_price": None, "target_price": None, "trailing_price": None, "taxa_abertura": 0.0, "taxa_abertura_paga": False})
 
 
+def verifica_distancia(lado, candidato, ignorar_id=None):
+    # Antes de nascer e antes de mover: >= 1 passo de TODAS as opostas e da
+    # ativa a sangrar (e das pendentes do proprio lado, para manter a grelha
+    # a passo exato). Se distancia < passo, afasta do conflito, 1 passo de cada
+    # vez, ate ficar a >= passo. Nunca devolve uma posicao a < passo.
+    passo = state["settings"]["step"]
+    novo = round_price(candidato)
+    for _ in range(30):
+        conflito = None
+        for o in state["orders"]:
+            if ignorar_id is not None and o["id"] == ignorar_id:
+                continue
+            if o["side"] == lado and o["status"] == "PENDING":
+                continue
+            if abs(round_price(preco_da(o)) - novo) < passo - 0.000001:
+                conflito = round_price(preco_da(o))
+                break
+        if conflito is None:
+            return novo
+        # Afasta do conflito: se a nova esta acima, sobe; se esta abaixo, desce.
+        novo = round_price(novo + passo) if novo >= conflito else round_price(novo - passo)
+    return novo
+
+
+def limpa_duplicados():
+    # Por lado + preco (PENDING usa price, ACTIVE usa entry), mantem so a primeira.
+    vistos = set()
+    limpos = []
+    for o in state["orders"]:
+        chave = (o["side"], round_price(preco_da(o)))
+        if chave in vistos:
+            continue
+        vistos.add(chave)
+        limpos.append(o)
+    state["orders"] = limpos
+
+
+def limpa_excesso():
+    # Total por lado = PENDING + ACTIVE = Qtd por lado, exatamente.
+    # Se houver 4 LONG ou 4 SHORT, apaga a PENDING mais distante. Nunca apaga ACTIVE.
+    for lado in ("LONG", "SHORT"):
+        while len([x for x in state["orders"] if x["side"] == lado]) > state["settings"]["orders_per_side"]:
+            pend = [x for x in state["orders"] if x["side"] == lado and x["status"] == "PENDING"]
+            if not pend:
+                break
+            longe = max(pend, key=lambda x: x["price"]) if lado == "LONG" else min(pend, key=lambda x: x["price"])
+            state["orders"] = [x for x in state["orders"] if x["id"] != longe["id"]]
+
+
 def nascer_atras(lado):
     # Nasce 1 atras da fila, a passo da ultima. So 1. So se total < Qtd por lado.
+    # NUNCA nasce do preco_atual: usa exatamente o decimal da ultima entrada do
+    # lado (ACTIVE ou PENDING). Ex: SHORT ACTIVE 44701.40 -> PENDING atras 44751.40.
+    # Nunca nasce a frente da ativa a sangrar: a frente e a direcao do alvo
+    # (SHORT: abaixo; LONG: acima). Atras = sentido oposto ao alvo, a 1 passo da ultima.
     s = state["settings"]
     rows = [o for o in state["orders"] if o["side"] == lado]
     if len(rows) >= s["orders_per_side"]:
@@ -277,10 +472,18 @@ def nascer_atras(lado):
         base = state["entry_price"] if state["entry_price"] is not None else state["price"]
         if base is None:
             return
-        nova_pendente(lado, afasta(lado, base + s["step"] if lado == "LONG" else base - s["step"]))
+        # Sem fila: unica excecao, base e a entrada inicial (nunca preco_atual).
+        nova_pendente(lado, verifica_distancia(lado, base + s["step"] if lado == "LONG" else base - s["step"]))
         return
+    # Ultima da fila: LONG = maior preco, SHORT = menor preco. A nova nasce
+    # a 1 passo PARA TRAS dessa ultima, herdando o seu decimal exato.
     ultimo = max(preco_da(o) for o in rows) if lado == "LONG" else min(preco_da(o) for o in rows)
-    nova_pendente(lado, afasta(lado, ultimo + s["step"] if lado == "LONG" else ultimo - s["step"]))
+    candidato = round_price(ultimo + s["step"]) if lado == "LONG" else round_price(ultimo - s["step"])
+    # Verificacao antes de nascer: >= passo de todas as opostas e da ativa.
+    candidato = verifica_distancia(lado, candidato)
+    if existe(lado, candidato) or existe_oposto(lado, candidato):
+        return
+    nova_pendente(lado, candidato)
 
 
 def mover_pendentes(preco):
@@ -307,26 +510,25 @@ def mover_pendentes(preco):
     if diff > 0:
         lado = "SHORT"
         state["last_reference_price"] = round_price(ref + passo)
-        # SHORT segue para cima: fica a preco - passo, preco - 2*passo, ...
-        alvos = [round_price(preco - passo * (i + 1)) for i in range(state["settings"]["orders_per_side"])]
+        # SHORT segue para cima: cada PENDING anda 1 passo a partir do SEU preco,
+        # nunca recalculada a partir do preco_atual (era isso que misturava
+        # o decimal .70 do preco_atual com o decimal .40 da ACTIVE e dava 1.30).
+        delta = passo
     else:
         lado = "LONG"
         state["last_reference_price"] = round_price(ref - passo)
-        # LONG segue para baixo: fica a preco + passo, preco + 2*passo, ...
-        alvos = [round_price(preco + passo * (i + 1)) for i in range(state["settings"]["orders_per_side"])]
+        # LONG segue para baixo: cada PENDING anda 1 passo a partir do SEU preco.
+        delta = -passo
     pend = [o for o in state["orders"] if o["side"] == lado and o["status"] == "PENDING"]
     pend.sort(key=lambda o: o["price"] if lado == "LONG" else -o["price"])
-    for i, o in enumerate(pend):
-        if i >= len(alvos):
-            break
-        novo = alvos[i]
-        # Nunca a menos de 1 passo da oposta, nunca no mesmo preco.
-        for _ in range(20):
-            if not existe(lado, novo) or round_price(preco_da(o)) == novo:
-                if not existe_oposto(lado, novo):
-                    break
-            novo = round_price(novo - passo) if lado == "SHORT" else round_price(novo + passo)
-        o["price"] = novo
+    for o in pend:
+        # 1 passo a partir da propria posicao: herda o decimal da ordem, nao do preco.
+        novo = round_price(o["price"] + delta)
+        # Antes de mover: verifica_distancia() contra opostas e ativa a sangrar.
+        # Se ficaria a < passo, corrige para passo exato, nunca a 1.30 nem a 49.20.
+        o["price"] = verifica_distancia(lado, novo, ignorar_id=o["id"])
+    limpa_duplicados()
+    limpa_excesso()
 
 
 def fechar_ativa(o, preco, motivo):
@@ -412,8 +614,9 @@ def ativar_fechar(preco):
                 perto["taxa_abertura"] = abs(perto["entry"]) * perto["qty"] * maker
                 perto["taxa_abertura_paga"] = True
                 if effective_mode() in ("PAPEL", "TESTE"):
+                    # UNICO sitio onde a taxa de abertura e registada: ao ativar, na hora.
+                    # Nao descontar mais em nenhum outro lugar (nem em calcula_saldo()).
                     state["taxas_abertura_pagas"] = round(state["taxas_abertura_pagas"] + perto["taxa_abertura"], 6)
-                    state["paper_balance"] = round(s["initial_paper_balance"] + state["realized_profit"] - state["taxas_abertura_pagas"], 6)
                 mudou = True
                 break
         if not mudou:
@@ -431,32 +634,21 @@ def engine_tick():
         state["last_price_at"] = time.strftime("%H:%M:%S", time.localtime())
         state["price_history"].append({"t": state["last_price_at"], "price": preco})
         state["price_history"] = state["price_history"][-240:]
-        vivo = 0.0
-        for o in state["orders"]:
-            if o["status"] == "ACTIVE" and o.get("entry") is not None:
-                vivo += net_profit(o["entry"], preco, o["side"], o["qty"])
-        state["live_profit"] = round(vivo, 6)
+        calcula_saldo()
         if not state["running"]:
             return
         # 2) Fechar depois ativar. 3) Fechar e nascer substituta (dentro de fechar_ativa).
+        limpa_duplicados()
+        limpa_excesso()
         ativar_fechar(preco)
         # 4) So depois mover pendentes. Se closing_only, nao move nem ativa: so fecha.
         if not state["closing_only"]:
             mover_pendentes(preco)
         # Teto: nunca mais que Qtd por lado, contando PENDING + ACTIVE.
-        for lado in ("LONG", "SHORT"):
-            while len([x for x in state["orders"] if x["side"] == lado]) > state["settings"]["orders_per_side"]:
-                pend = [x for x in state["orders"] if x["side"] == lado and x["status"] == "PENDING"]
-                if not pend:
-                    break
-                longe = max(pend, key=lambda x: x["price"]) if lado == "LONG" else min(pend, key=lambda x: x["price"])
-                state["orders"] = [x for x in state["orders"] if x["id"] != longe["id"]]
-        vivo = 0.0
-        for o in state["orders"]:
-            if o["status"] == "ACTIVE" and o.get("entry") is not None:
-                vivo += net_profit(o["entry"], preco, o["side"], o["qty"])
-        state["live_profit"] = round(vivo, 6)
-        total = state["realized_profit"] + state["live_profit"] - state["taxas_abertura_pagas"]
+        limpa_duplicados()
+        limpa_excesso()
+        calc = calcula_saldo()
+        total = calc["lucro_total"]
         if total >= state["settings"]["target_profit"] and state["settings"]["target_profit"] > 0 and not state["closing_only"]:
             state["closing_only"] = True
             state["message"] = "Meta atingida. Modo FECHAR SO: nao abre mais, nao ativa mais."
@@ -477,25 +669,13 @@ def engine_loop():
 
 def public_state():
     s = state["settings"]
-    if effective_mode() == "REAL":
-        saldo = state["paper_balance"]
-        if time.time() - _BALANCE["at"] >= 5.0:
-            ex = get_exchange()
-            if ex is not None:
-                try:
-                    b = ex.fetch_balance()
-                    saldo = float((b.get("USDT") or {}).get("free") or 0)
-                    _BALANCE["value"] = saldo
-                    _BALANCE["at"] = time.time()
-                except Exception:
-                    pass
-        if _BALANCE["value"] is not None:
-            saldo = _BALANCE["value"]
-    else:
-        saldo = round(s["initial_paper_balance"] + state["realized_profit"] - state["taxas_abertura_pagas"], 6)
-    total = round(state["realized_profit"] + state["live_profit"] - state["taxas_abertura_pagas"], 6)
+    # Todos os valores de saldo / lucro vêm de calcula_saldo(), a mesma funcao do loop.
+    # Assim Dashboard e /api/state batem sempre: saldo - 1000 = lucro_total = obtido + vivo (PAPEL).
+    calc = calcula_saldo()
+    saldo = calc["saldo"]
+    total = calc["lucro_total"]
     maker, taker = current_fees()
-    return {"running": state["running"], "closing_only": state["closing_only"], "price": state["price"], "preco_atual": state["price"], "entry_price": state["entry_price"], "last_reference_price": state["last_reference_price"], "reference_price": state["price"], "last_price_at": state["last_price_at"], "price_source": state["price_source"], "bybit_error": state["bybit_error"], "bybit_ok": state["price"] is not None, "message": state["message"], "settings": s, "saved_mode": s["mode"], "effective_mode": effective_mode(), "mode_warning": mode_warning(), "maker_fee": maker, "taker_fee": taker, "balance": saldo, "realized_profit": state["realized_profit"], "live_profit": state["live_profit"], "taxas_abertura_pagas": state["taxas_abertura_pagas"], "total_profit": total, "orders": state["orders"], "open": [o for o in state["orders"] if o["status"] == "ACTIVE"], "history": state["history"], "price_history": state["price_history"]}
+    return {"running": state["running"], "closing_only": state["closing_only"], "price": state["price"], "preco_atual": state["price"], "entry_price": state["entry_price"], "last_reference_price": state["last_reference_price"], "reference_price": state["price"], "last_price_at": state["last_price_at"], "price_source": state["price_source"], "bybit_error": state["bybit_error"], "bybit_ok": state["price"] is not None and not state["bybit_error"], "message": state["message"], "settings": s, "saved_mode": s["mode"], "effective_mode": effective_mode(), "mode_warning": mode_warning(), "maker_fee": maker, "taker_fee": taker, "balance": saldo, "saldo": saldo, "realized_profit": calc["lucro_obtido"], "lucro_obtido": calc["lucro_obtido"], "live_profit": calc["lucro_vivo"], "lucro_vivo": calc["lucro_vivo"], "taxas_abertura_pagas": state["taxas_abertura_pagas"], "total_profit": total, "lucro_total": total, "orders": state["orders"], "open": [o for o in state["orders"] if o["status"] == "ACTIVE"], "history": state["history"], "price_history": state["price_history"]}
 
 
 @app.route("/")
@@ -522,7 +702,7 @@ def api_start():
                 break
             time.sleep(1.0)
         if preco is None or preco <= 0:
-            return jsonify({"ok": False, "message": "Sem preco da Bybit. Verifica a net / Render. Erro: " + (state["bybit_error"] or "sem resposta"), "bybit_error": state["bybit_error"]}), 503
+            return jsonify({"ok": False, "message": "Sem preco da Bybit. Verifica a net / Render. Erro: " + (state["bybit_error"] or "sem resposta"), "bybit_error": state["bybit_error"], "price_source": state["price_source"], "bybit_ok": False}), 503
         s = state["settings"]
         if effective_mode() == "REAL":
             ex = get_exchange()
